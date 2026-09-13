@@ -1,0 +1,100 @@
+// models/orderModel.js
+import mongoose from 'mongoose';
+
+const orderItemSchema = new mongoose.Schema({
+  productId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Products',
+    required: true
+  },
+  quantity: {
+    type: Number,
+    required: true
+  },
+  price: {
+    type: Number,
+    required: true
+  },
+  name: {
+    type: String,
+    required: true
+  },
+  image: {
+    type: String,
+    required: true
+  }
+});
+
+const addressSchema = new mongoose.Schema({
+  street: { type: String, required: true },
+  city: { type: String, required: true },
+  state: { type: String, required: true },
+  zipCode: { type: String, required: false, default: "" },
+  country: { type: String, required: true }
+});
+
+const orderSchema = new mongoose.Schema({
+  orderId: {
+    type: String,
+    unique: true,
+    required: true
+  },
+  userId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    required: true
+  },
+  items: [orderItemSchema],
+  subtotal: {
+    type: Number,
+    required: true
+  },
+  deliveryCharge: {
+    type: Number,
+    default: 120
+  },
+  totalAmount: {
+    type: Number,
+    required: true
+  },
+  shippingAddress: addressSchema,
+  paymentMethod: {
+    type: String,
+    enum: ['credit_card', 'debit_card', 'paypal', 'cash_on_delivery'],
+    required: true
+  },
+  paymentStatus: {
+    type: String,
+    enum: ['pending', 'completed', 'failed', 'refunded'],
+    default: 'pending'
+  },
+  orderStatus: {
+    type: String,
+    enum: ['Pending', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled'],
+    default: 'Pending'
+  },
+  deliveryDate: {
+    type: Date
+  },
+  trackingNumber: {
+    type: String
+  },
+  carrier: {
+    type: String
+  }
+}, {
+  timestamps: true
+});
+
+// Generate order ID before saving
+orderSchema.pre('save', function(next) {
+  if (!this.orderId) {
+    // Use timestamp + random suffix to avoid duplicates
+    const timestamp = Date.now();
+    const random = Math.floor(Math.random() * 1000);
+    this.orderId = `ORD${timestamp}${random}`;
+  }
+  next();
+});
+
+export const Order = mongoose.model('Order', orderSchema);
