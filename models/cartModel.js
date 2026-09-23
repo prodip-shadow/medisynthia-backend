@@ -43,6 +43,16 @@ const cartSchema = new mongoose.Schema({
     type: Number,
     required: true,
     default: 0
+  },
+  appliedCoupon: {
+    code: { type: String, default: null },
+    discountType: { type: String, default: null },
+    discountValue: { type: Number, default: 0 },
+    discountAmount: { type: Number, default: 0 },
+  },
+  couponDiscount: {
+    type: Number,
+    default: 0,
   }
 }, {
   timestamps: true

@@ -1,11 +1,13 @@
-// routes/orderRoutes.js
+// routes/cartRoute.js
 import express from 'express';
 import {
   getCart,
   addToCart,
   updateCartItem,
   removeFromCart,
-  clearCart
+  clearCart,
+  applyCartCoupon,
+  removeCartCoupon,
 } from '../controllers/cartController.js';
 import { adminAuthentication, userAuthentication } from '../middleware/isAuthentication.js';
 
@@ -20,5 +22,9 @@ router.route('/')
 router.route('/item/:itemId')
   .put(userAuthentication, updateCartItem)
   .delete(userAuthentication, removeFromCart);
+
+// Coupon routes for cart
+router.post('/apply-coupon', userAuthentication, applyCartCoupon);
+router.delete('/remove-coupon', userAuthentication, removeCartCoupon);
 
 export default router;

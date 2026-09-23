@@ -21,6 +21,7 @@ import chatRoute from './routes/chatRoute.js';
 import contactRoute from './routes/contactRoute.js';
 import supplierRoute from './routes/supplierRoute.js';
 import genericRoute from './routes/genericRoute.js';
+import couponRoute from './routes/couponRoute.js';
 
 // Import socket handler
 import setupChatHandlers from "./socketHandlers/chatHandler.js";
@@ -52,6 +53,7 @@ app.use(cors(corsOptions));
 // Middleware
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
+
 app.use("/uploads", express.static("uploads"));
 app.use("/chat", express.static("chat"));
 
@@ -78,6 +80,7 @@ app.use('/subcategory', subcategory);
 app.use('/supplier', supplierRoute);
 app.use('/generic', genericRoute);
 app.use('/api/chat', chatRoute);
+app.use('/coupon', couponRoute);
 app.use('/', contactRoute);
 
 // Global error handling middleware

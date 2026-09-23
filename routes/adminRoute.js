@@ -7,6 +7,14 @@ import { createRateLimiter, createEmailRateLimiter } from '../middleware/rateLim
 import {deletePrescriptionsBeforeDate, getPrescriptionById, updatePrescriptionStatus} from '../controllers/prescriptionController.js'
 import { getAllPrescriptions, deletePrescription } from '../controllers/prescriptionController.js';
 import { getCommentsByProduct,updateComment,deleteComment } from '../controllers/commentComtroller.js';
+import {
+  createCoupon,
+  getAllCoupons,
+  getCouponById,
+  updateCoupon,
+  deleteCoupon,
+  toggleCouponStatus,
+} from '../controllers/couponController.js';
 const router = express.Router()
 
 // Rate limiters
@@ -54,9 +62,13 @@ router.get("/comment/:productId",adminAuthentication, getCommentsByProduct);
 router.put("/comment/:id",adminAuthentication, updateComment);
 router.delete("/comment/:id", adminAuthentication, deleteComment);
 
-
-
-
+// ================= COUPON MANAGEMENT ROUTES =================
+router.post('/coupon/create', adminAuthentication, createCoupon);
+router.get('/coupon/all', adminAuthentication, getAllCoupons);
+router.get('/coupon/:id', adminAuthentication, getCouponById);
+router.put('/coupon/:id', adminAuthentication, updateCoupon);
+router.delete('/coupon/:id', adminAuthentication, deleteCoupon);
+router.patch('/coupon/:id/status', adminAuthentication, toggleCouponStatus);
 
 export default router;
 

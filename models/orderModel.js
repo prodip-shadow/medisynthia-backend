@@ -49,6 +49,16 @@ const orderSchema = new mongoose.Schema({
     type: Number,
     required: true
   },
+  coupon: {
+    code: { type: String, default: null },
+    discountAmount: { type: Number, default: 0 },
+    discountType: { type: String, default: null },
+    discountValue: { type: Number, default: 0 }
+  },
+  couponDiscount: {
+    type: Number,
+    default: 0
+  },
   deliveryCharge: {
     type: Number,
     default: 120

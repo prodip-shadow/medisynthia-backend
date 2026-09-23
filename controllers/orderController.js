@@ -2,6 +2,8 @@ import { Cart } from '../models/cartModel.js';
 import { Order } from '../models/orderModel.js';
 import { User } from '../models/userModel.js';
 import { Products } from '../models/productModel.js';
+import { Coupon } from '../models/couponModel.js';
+import { calculateCouponDiscount } from './couponController.js';
 
 // Create new order
 export const createOrder = async (req, res) => {
@@ -132,6 +134,14 @@ export const createOrder = async (req, res) => {
         }
       }
 
+      if (prod.isCallForPrice) {
+        return res.status(400).json({
+          success: false,
+          message: `Product '${prod.productName || "Unknown"}' is marked as 'Call for Price' and cannot be ordered online. Please call customer support.`,
+          callForPriceHint: prod.callForPriceHint || "Please call for price and availability: +8801XXXXXXXXX"
+        });
+      }
+
       const price = computeEffectivePrice(prod);
 
       orderItems.push({
@@ -145,10 +155,46 @@ export const createOrder = async (req, res) => {
       totalAmount += price * item.quantity;
     }
 
+    // Subtotal of items
+    const subtotal = totalAmount;
+
+    // Process coupon code if provided in request or already applied in cart (#5)
+    let couponDiscount = 0;
+    let appliedCouponData = { code: null, discountAmount: 0, discountType: null, discountValue: 0 };
+    let couponDoc = null;
+
+    const couponCodeToApply = req.body.couponCode || cart.appliedCoupon?.code;
+    if (couponCodeToApply) {
+      const cleanCode = couponCodeToApply.toString().trim().toUpperCase();
+      couponDoc = await Coupon.findOne({ code: cleanCode });
+      if (couponDoc) {
+        const calc = calculateCouponDiscount(couponDoc, subtotal, userId);
+        if (calc.valid) {
+          couponDiscount = calc.discountAmount;
+          appliedCouponData = {
+            code: couponDoc.code,
+            discountAmount: calc.discountAmount,
+            discountType: couponDoc.discountType,
+            discountValue: couponDoc.discountValue,
+          };
+        } else if (req.body.couponCode) {
+          return res.status(400).json({
+            success: false,
+            message: calc.message,
+          });
+        }
+      } else if (req.body.couponCode) {
+        return res.status(404).json({
+          success: false,
+          message: `Coupon code '${couponCodeToApply}' not found`,
+        });
+      }
+    }
+
     // Add delivery charge
     const deliveryCharge = 120;
-    const subtotal = totalAmount;
-    totalAmount += deliveryCharge;
+    const discountedSubtotal = Math.max(0, +(subtotal - couponDiscount).toFixed(2));
+    const finalTotalAmount = +(discountedSubtotal + deliveryCharge).toFixed(2);
 
     // Normalize address object (handle both zipCode and postalCode)
     const normalizedAddress = {
@@ -183,11 +229,28 @@ export const createOrder = async (req, res) => {
       userId,
       items: orderItems,
       subtotal,
+      coupon: appliedCouponData,
+      couponDiscount,
       deliveryCharge,
-      totalAmount,
+      totalAmount: finalTotalAmount,
       shippingAddress: normalizedAddress,
       paymentMethod
     });
+
+    // Record coupon usage if applied
+    if (couponDoc && couponDiscount > 0) {
+      try {
+        couponDoc.usedCount += 1;
+        couponDoc.usedBy.push({
+          userId,
+          orderId: order.orderId,
+          usedAt: new Date(),
+        });
+        await couponDoc.save();
+      } catch (couponSaveErr) {
+        console.error("Warning: Error updating coupon usage:", couponSaveErr.message);
+      }
+    }
 
     /* ======================================================
        3️⃣ REMOVE ONLY CHECKED-OUT ITEMS
@@ -200,6 +263,10 @@ export const createOrder = async (req, res) => {
         cart.items = cart.items.filter(
           item => !checkedOutIds.includes(item._id.toString())
         );
+        if (cart.items.length === 0) {
+          cart.appliedCoupon = { code: null, discountType: null, discountValue: 0, discountAmount: 0 };
+          cart.couponDiscount = 0;
+        }
         cart.markModified("items");
         await cart.save();
       }
@@ -211,7 +278,7 @@ export const createOrder = async (req, res) => {
       .populate("items.productId", "productName productImgUrl")
       .populate("userId", "name email phone");
 
-    res.status(201).json({
+    return res.status(201).json({
       success: true,
       message: "Order created successfully",
       order: populatedOrder,
@@ -340,12 +407,35 @@ export const cancelOrder = async (req, res) => {
       });
     }
 
+    if (order.orderStatus === "Cancelled") {
+      return res.status(400).json({
+        success: false,
+        message: "Order is already cancelled"
+      });
+    }
+
     order.orderStatus = "Cancelled";
     await order.save();
 
+    // Roll back coupon usage if coupon was applied (#5)
+    if (order.coupon && order.coupon.code && order.couponDiscount > 0) {
+      try {
+        const coupon = await Coupon.findOne({ code: order.coupon.code });
+        if (coupon) {
+          coupon.usedCount = Math.max(0, coupon.usedCount - 1);
+          if (Array.isArray(coupon.usedBy)) {
+            coupon.usedBy = coupon.usedBy.filter(u => u.orderId !== order.orderId);
+          }
+          await coupon.save();
+        }
+      } catch (couponErr) {
+        console.error("Warning: Error restoring coupon on cancellation:", couponErr.message);
+      }
+    }
+
     res.status(200).json({
       success: true,
-      message: "Order cancelled",
+      message: "Order cancelled successfully",
       order
     });
   } catch (error) {
@@ -361,9 +451,7 @@ export const cancelOrder = async (req, res) => {
 // Admin creates order for a customer
 export const createOrderForCustomer = async (req, res) => {
   try {
-    const { userId, items, shippingAddress, paymentMethod } = req.body;
-
-    
+    const { userId, items, shippingAddress, paymentMethod, couponCode } = req.body;
 
     if (!userId || !items || !items.length || !shippingAddress || !paymentMethod) {
       return res.status(400).json({
@@ -383,6 +471,7 @@ export const createOrderForCustomer = async (req, res) => {
 
     // compute effective price helper
     const computeEffectivePrice = (p) => {
+      if (p.isCallForPrice) return 0;
       const price = Number(p.productPrice) || 0;
       const prodDisc = Number(p.discountPercentage) || 0;
       const subDisc = p.subCategory ? Number(p.subCategory.discountPercentage || 0) : 0;
@@ -408,6 +497,14 @@ export const createOrderForCustomer = async (req, res) => {
         });
       }
 
+      if (prod.isCallForPrice) {
+        return res.status(400).json({
+          success: false,
+          message: `Product '${prod.productName || "Unknown"}' is marked as 'Call for Price'. Please set a regular price before creating an order.`,
+          callForPriceHint: prod.callForPriceHint || "Please call for price and availability: +8801XXXXXXXXX"
+        });
+      }
+
       const price = computeEffectivePrice(prod);
 
       orderItems.push({
@@ -421,26 +518,77 @@ export const createOrderForCustomer = async (req, res) => {
       totalAmount += price * quantity;
     }
 
+    // Subtotal
+    const subtotal = totalAmount;
+
+    // Coupon discount logic
+    let couponDiscount = 0;
+    let appliedCouponData = { code: null, discountAmount: 0, discountType: null, discountValue: 0 };
+    let couponDoc = null;
+
+    if (couponCode) {
+      const cleanCode = couponCode.toString().trim().toUpperCase();
+      couponDoc = await Coupon.findOne({ code: cleanCode });
+      if (couponDoc) {
+        const calc = calculateCouponDiscount(couponDoc, subtotal, userId);
+        if (calc.valid) {
+          couponDiscount = calc.discountAmount;
+          appliedCouponData = {
+            code: couponDoc.code,
+            discountAmount: calc.discountAmount,
+            discountType: couponDoc.discountType,
+            discountValue: couponDoc.discountValue,
+          };
+        } else {
+          return res.status(400).json({
+            success: false,
+            message: calc.message,
+          });
+        }
+      } else {
+        return res.status(404).json({
+          success: false,
+          message: `Coupon code '${couponCode}' not found`,
+        });
+      }
+    }
+
     // Add delivery charge
     const deliveryCharge = 120;
-    const subtotal = totalAmount;
-    totalAmount += deliveryCharge;
+    const discountedSubtotal = Math.max(0, +(subtotal - couponDiscount).toFixed(2));
+    const finalTotalAmount = +(discountedSubtotal + deliveryCharge).toFixed(2);
 
     const order = new Order({
       orderId: `ORD${Date.now()}${Math.random().toString(36).substr(2, 9).toUpperCase()}`,
       userId,
       items: orderItems,
       subtotal,
+      coupon: appliedCouponData,
+      couponDiscount,
       deliveryCharge,
-      totalAmount,
+      totalAmount: finalTotalAmount,
       shippingAddress,
       paymentMethod,
       orderStatus: 'Confirmed',
       paymentStatus: 'completed'
     });
 
-    
     await order.save();
+
+    // Record coupon usage if applied
+    if (couponDoc && couponDiscount > 0) {
+      try {
+        couponDoc.usedCount += 1;
+        couponDoc.usedBy.push({
+          userId,
+          orderId: order.orderId,
+          usedAt: new Date(),
+        });
+        await couponDoc.save();
+      } catch (couponErr) {
+        console.error("Warning: Error updating coupon usage:", couponErr.message);
+      }
+    }
 
     const populatedOrder = await Order.findById(order._id)
       .populate('userId', 'name email')
@@ -584,7 +732,10 @@ export const updateOrderItems = async (req, res) => {
     });
 
     order.items = updatedItems;
-    order.totalAmount = totalAmount;
+    order.subtotal = totalAmount;
+    const deliveryCharge = order.deliveryCharge !== undefined ? order.deliveryCharge : 120;
+    const finalAmount = +(Math.max(0, totalAmount - (order.couponDiscount || 0)) + deliveryCharge).toFixed(2);
+    order.totalAmount = finalAmount;
     await order.save();
 
     res.status(200).json({
@@ -866,6 +1017,21 @@ export const deleteOrder = async (req, res) => {
         success: false,
         message: "Order not found"
       });
+    }
+
+    if (order.orderStatus !== "Cancelled" && order.coupon && order.coupon.code && order.couponDiscount > 0) {
+      try {
+        const coupon = await Coupon.findOne({ code: order.coupon.code });
+        if (coupon) {
+          coupon.usedCount = Math.max(0, coupon.usedCount - 1);
+          if (Array.isArray(coupon.usedBy)) {
+            coupon.usedBy = coupon.usedBy.filter(u => u.orderId !== order.orderId);
+          }
+          await coupon.save();
+        }
+      } catch (couponErr) {
+        console.error("Warning: Error restoring coupon on deletion:", couponErr.message);
+      }
     }
 
     await Order.deleteOne({ orderId });

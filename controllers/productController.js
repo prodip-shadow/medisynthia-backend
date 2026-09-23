@@ -2,10 +2,45 @@ import { Products } from "../models/productModel.js";
 import { Category } from "../models/categoryModels.js";
 import mongoose from "mongoose";
 import fs from "fs";
-import path from 'path'
+import path from 'path';
 import { fileURLToPath } from "url";
+import { slugify, buildProductSeo } from "../utils/seoHelper.js";
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+// Helper to compute effective price considering Call for Price and hierarchy discounts
+export const computeEffectivePrice = (p) => {
+  if (!p) return { originalPrice: 0, discountPercentage: 0, effectivePrice: 0, isCallForPrice: false };
+  
+  if (p.isCallForPrice) {
+    return {
+      isCallForPrice: true,
+      callForPriceHint: p.callForPriceHint || "Please call for price and availability: +8801XXXXXXXXX",
+      originalPrice: 0,
+      discountPercentage: 0,
+      effectivePrice: 0
+    };
+  }
+
+  const price = Number(p.productPrice) || 0;
+  const prodDisc = Number(p.discountPercentage) || 0;
+  const subDisc = p.subCategory ? Number(p.subCategory.discountPercentage || 0) : 0;
+  const catDisc = p.category ? Number(p.category.discountPercentage || 0) : 0;
+
+  let applied = 0;
+  if (prodDisc > 0) applied = prodDisc;
+  else if (subDisc > 0) applied = subDisc;
+  else if (catDisc > 0) applied = catDisc;
+
+  const effective = +(price * (1 - applied / 100)).toFixed(2);
+  return { 
+    isCallForPrice: false,
+    originalPrice: price, 
+    discountPercentage: applied, 
+    effectivePrice: effective 
+  };
+};
 
 export const getProduct = async (req, res) => {
   try {
@@ -17,6 +52,7 @@ export const getProduct = async (req, res) => {
     const exclude = req.query.exclude;
     const productGeneric = req.query.productGeneric;
     const isAvailable = req.query.isAvailable; // Add availability filter
+    const isCallForPrice = req.query.isCallForPrice; // Optional filter
 
     const skip = (page - 1) * limit;
 
@@ -26,13 +62,15 @@ export const getProduct = async (req, res) => {
     if (subCategory) filter.subCategory = subCategory;
     if (productGeneric) filter.productGeneric = productGeneric;
     if (search) {
-      // Use regex to search for products where the name contains the search term
-      // This will match "Ace" with "Ace", "Ace Plus", "Ace Pro", etc.
       filter.productName = { $regex: `\\b${search}`, $options: 'i' };
     }
     // Add availability filter
     if (isAvailable !== undefined && isAvailable !== null && isAvailable !== '') {
       filter.isAvailable = isAvailable === 'true';
+    }
+    // Filter for call-for-price if requested
+    if (isCallForPrice !== undefined && isCallForPrice !== null && isCallForPrice !== '') {
+      filter.isCallForPrice = isCallForPrice === 'true';
     }
     // Exclude current product by ID
     if (exclude && mongoose.Types.ObjectId.isValid(exclude)) {
@@ -44,10 +82,10 @@ export const getProduct = async (req, res) => {
       .limit(limit)
       .populate('category')
       .populate('subCategory')
-      .populate('productGeneric').sort({ createdAt: -1 });
+      .populate('productGeneric')
+      .sort({ createdAt: -1 });
     const total = await Products.countDocuments(filter);
 
-    // Return empty array with success if no products found (instead of 404)
     if (!products || products.length === 0) {
       return res.status(200).json({
         success: true,
@@ -59,24 +97,14 @@ export const getProduct = async (req, res) => {
       });
     }
 
-    const computeEffectivePrice = (p) => {
-      const price = Number(p.productPrice) || 0;
-      const prodDisc = Number(p.discountPercentage) || 0;
-      const subDisc = p.subCategory ? Number(p.subCategory.discountPercentage || 0) : 0;
-      const catDisc = p.category ? Number(p.category.discountPercentage || 0) : 0;
-
-      let applied = 0;
-      if (prodDisc > 0) applied = prodDisc;
-      else if (subDisc > 0) applied = subDisc;
-      else if (catDisc > 0) applied = catDisc;
-
-      const effective = +(price * (1 - applied / 100)).toFixed(2);
-      return { originalPrice: price, discountPercentage: applied, effectivePrice: effective };
-    };
-
-    const productsWithPrice = products.map(p => {
+    const productsWithDetails = products.map(p => {
       const priceInfo = computeEffectivePrice(p);
-      return { ...p.toObject(), priceInfo };
+      const seo = buildProductSeo(p);
+      return { 
+        ...p.toObject(), 
+        priceInfo,
+        seo 
+      };
     });
 
     return res.status(200).json({
@@ -85,7 +113,7 @@ export const getProduct = async (req, res) => {
       limit,
       totalProducts: total,
       totalPages: Math.ceil(total / limit),
-      products: productsWithPrice
+      products: productsWithDetails
     });
   } catch (error) {
     res.status(500).json({
@@ -94,6 +122,7 @@ export const getProduct = async (req, res) => {
     });
   }
 };
+
 export const getProductById = async (req, res) => {
   try {
     const { id } = req.params;
@@ -117,9 +146,109 @@ export const getProductById = async (req, res) => {
       });
     }
 
+    // Auto-populate slug for existing products if not present
+    if (product && !product.slug && product.productName) {
+      try {
+        let baseSlug = slugify(product.productName);
+        if (baseSlug) {
+          let finalSlug = baseSlug;
+          let counter = 1;
+          while (await Products.findOne({ slug: finalSlug, _id: { $ne: product._id } })) {
+            finalSlug = `${baseSlug}-${counter}`;
+            counter++;
+          }
+          product.slug = finalSlug;
+          await product.save();
+        }
+      } catch (slugSaveErr) {
+        console.error("Warning: Auto-populating slug error:", slugSaveErr.message);
+      }
+    }
+
+    const priceInfo = computeEffectivePrice(product);
+    const seo = buildProductSeo(product);
+
     return res.status(200).json({
       success: true,
-      product
+      product: {
+        ...product.toObject(),
+        priceInfo,
+        seo
+      }
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+};
+
+export const getProductBySlug = async (req, res) => {
+  try {
+    const { slug } = req.params;
+    if (!slug) {
+      return res.status(400).json({
+        success: false,
+        message: "Product slug is required"
+      });
+    }
+
+    let product = await Products.findOne({ slug })
+      .populate("category")
+      .populate("subCategory")
+      .populate("supplier")
+      .populate("productGeneric");
+
+    // Fallback 1: Check if slug is a valid MongoDB ObjectId (for backwards compatibility)
+    if (!product && mongoose.Types.ObjectId.isValid(slug)) {
+      product = await Products.findById(slug)
+        .populate("category")
+        .populate("subCategory")
+        .populate("supplier")
+        .populate("productGeneric");
+    }
+
+    // Fallback 2: Support existing products that don't have a persisted slug yet
+    if (!product) {
+      const unsluggedProducts = await Products.find({
+        $or: [{ slug: { $exists: false } }, { slug: null }, { slug: "" }]
+      })
+        .populate("category")
+        .populate("subCategory")
+        .populate("supplier")
+        .populate("productGeneric");
+
+      const match = unsluggedProducts.find(p => slugify(p.productName) === slug);
+      if (match) {
+        product = match;
+        // Lazily persist the slug for future direct lookups
+        try {
+          product.slug = slug;
+          await product.save();
+        } catch (saveErr) {
+          console.error("Warning: Error auto-saving slug for existing product:", saveErr.message);
+        }
+      }
+    }
+
+    if (!product) {
+      return res.status(404).json({
+        success: false,
+        message: "Product not found"
+      });
+    }
+
+    const priceInfo = computeEffectivePrice(product);
+    const seo = buildProductSeo(product);
+
+    return res.status(200).json({
+      success: true,
+      product: {
+        ...product.toObject(),
+        priceInfo,
+        seo
+      }
     });
   } catch (error) {
     res.status(500).json({
@@ -144,21 +273,34 @@ export const addProduct = async (req, res) => {
     const imageUrl = `/uploads/products/${file.filename}`;
     const data = req.body;
 
+    const isCallForPrice = data.isCallForPrice === "true" || data.isCallForPrice === true;
+
     // Validate required fields
-    if (!data.productName || !data.productPrice) {
+    if (!data.productName) {
       return res.status(400).json({
         success: false,
-        message: "Product name and price are required",
+        message: "Product name is required",
       });
     }
 
-    // Parse and validate productPrice
-    const price = Number(data.productPrice);
-    if (isNaN(price) || price < 0) {
-      return res.status(400).json({
-        success: false,
-        message: "productPrice must be a non-negative number",
-      });
+    // Price validation: If not Call for Price, price is required and must be non-negative
+    let price = 0;
+    if (!isCallForPrice) {
+      if (data.productPrice === undefined || data.productPrice === null || data.productPrice === "") {
+        return res.status(400).json({
+          success: false,
+          message: "Product price is required when not marked as Call for Price",
+        });
+      }
+      price = Number(data.productPrice);
+      if (isNaN(price) || price < 0) {
+        return res.status(400).json({
+          success: false,
+          message: "productPrice must be a non-negative number",
+        });
+      }
+    } else if (data.productPrice !== undefined && data.productPrice !== null && data.productPrice !== "") {
+      price = Number(data.productPrice) || 0;
     }
 
     // Parse and validate discountPercentage
@@ -173,6 +315,26 @@ export const addProduct = async (req, res) => {
       }
     }
 
+    // Dynamic SEO: Generate unique slug
+    let baseSlug = slugify(data.slug || data.productName);
+    if (!baseSlug) baseSlug = `product-${Date.now()}`;
+    let finalSlug = baseSlug;
+    let counter = 1;
+    while (await Products.findOne({ slug: finalSlug })) {
+      finalSlug = `${baseSlug}-${counter}`;
+      counter++;
+    }
+
+    // Process keywords
+    let keywordsArr = [];
+    if (data.keywords) {
+      if (Array.isArray(data.keywords)) {
+        keywordsArr = data.keywords.map(k => String(k).trim()).filter(Boolean);
+      } else if (typeof data.keywords === "string") {
+        keywordsArr = data.keywords.split(",").map(k => k.trim()).filter(Boolean);
+      }
+    }
+
     // Helper to clean empty ObjectId fields
     const cleanObjectId = (val) => {
       if (!val || val === "") return undefined;
@@ -182,8 +344,8 @@ export const addProduct = async (req, res) => {
     const newProduct = await Products.create({
       productId: data.productId || undefined,
       productName: data.productName.trim(),
-      productGeneric:data.productGenericName || undefined,
-      productSuplier: data.productSuplier || undefined,
+      productGeneric: data.productGenericName || undefined,
+      productSupplierName: data.productSupplierName || data.productSuplier || undefined,
 
       strength: data.strength || undefined,
       dose: data.dose || undefined,
@@ -199,12 +361,30 @@ export const addProduct = async (req, res) => {
       productPrice: price,
       discountPercentage: discount,
       isAvailable: data.isAvailable === "true" || data.isAvailable === true,
+
+      // Call for Price fields
+      isCallForPrice,
+      callForPriceHint: data.callForPriceHint?.trim() || undefined,
+
+      // Dynamic SEO fields
+      slug: finalSlug,
+      metaTitle: data.metaTitle?.trim() || undefined,
+      metaDescription: data.metaDescription?.trim() || undefined,
+      keywords: keywordsArr.length > 0 ? keywordsArr : undefined,
+      canonicalUrl: data.canonicalUrl?.trim() || undefined,
     });
+
+    const priceInfo = computeEffectivePrice(newProduct);
+    const seo = buildProductSeo(newProduct);
 
     return res.status(201).json({
       success: true,
       message: "Product added successfully",
-      newProduct,
+      newProduct: {
+        ...newProduct.toObject(),
+        priceInfo,
+        seo
+      },
     });
 
   } catch (error) {
@@ -250,7 +430,7 @@ export const updateProduct = async (req, res) => {
     const updatedFields = {
       productName: data.productName?.trim(),
       productGeneric: data.productGenericName || undefined,
-      productSuplier: data.productSuplier || undefined,
+      productSupplierName: data.productSupplierName || data.productSuplier || undefined,
       strength: data.strength || undefined,
       dose: data.dose || undefined,
 
@@ -261,8 +441,16 @@ export const updateProduct = async (req, res) => {
       productDescription: data.productDescription || undefined,
       sideEffect: data.sideEffect || undefined,
 
-      isAvailable: data.isAvailable === "true" || data.isAvailable === true,
+      isAvailable: data.isAvailable !== undefined ? (data.isAvailable === "true" || data.isAvailable === true) : undefined,
     };
+
+    // Call for Price updates
+    if (data.isCallForPrice !== undefined) {
+      updatedFields.isCallForPrice = data.isCallForPrice === "true" || data.isCallForPrice === true;
+    }
+    if (data.callForPriceHint !== undefined) {
+      updatedFields.callForPriceHint = data.callForPriceHint.trim();
+    }
 
     // Price validation (if updating)
     if (data.productPrice !== undefined) {
@@ -286,6 +474,28 @@ export const updateProduct = async (req, res) => {
         });
       }
       updatedFields.discountPercentage = discount;
+    }
+
+    // Dynamic SEO updates
+    if (data.slug) {
+      let baseSlug = slugify(data.slug);
+      let finalSlug = baseSlug;
+      let counter = 1;
+      while (await Products.findOne({ slug: finalSlug, _id: { $ne: id } })) {
+        finalSlug = `${baseSlug}-${counter}`;
+        counter++;
+      }
+      updatedFields.slug = finalSlug;
+    }
+    if (data.metaTitle !== undefined) updatedFields.metaTitle = data.metaTitle.trim();
+    if (data.metaDescription !== undefined) updatedFields.metaDescription = data.metaDescription.trim();
+    if (data.canonicalUrl !== undefined) updatedFields.canonicalUrl = data.canonicalUrl.trim();
+    if (data.keywords !== undefined) {
+      if (Array.isArray(data.keywords)) {
+        updatedFields.keywords = data.keywords.map(k => String(k).trim()).filter(Boolean);
+      } else if (typeof data.keywords === "string") {
+        updatedFields.keywords = data.keywords.split(",").map(k => k.trim()).filter(Boolean);
+      }
     }
 
     // Handle image update
@@ -312,10 +522,17 @@ export const updateProduct = async (req, res) => {
       { new: true, runValidators: true }
     );
 
+    const priceInfo = computeEffectivePrice(updatedProduct);
+    const seo = buildProductSeo(updatedProduct);
+
     return res.status(200).json({
       success: true,
       message: "Product updated successfully",
-      updatedProduct,
+      updatedProduct: {
+        ...updatedProduct.toObject(),
+        priceInfo,
+        seo
+      },
     });
 
   } catch (error) {
@@ -570,13 +787,24 @@ export const searchProducts = async (req, res) => {
     if (products.length === 0) {
       return res.status(404).json({
         success: false,
-        message: "No products found"
+        message: "No products found",
+        callForPriceHint: "Can't find the medicine you're looking for? Call our hotline for price and special order availability: +8801XXXXXXXXX"
       });
     }
 
+    const productsWithDetails = products.map(p => {
+      const priceInfo = computeEffectivePrice(p);
+      const seo = buildProductSeo(p);
+      return {
+        ...p.toObject(),
+        priceInfo,
+        seo
+      };
+    });
+
     res.status(200).json({
       success: true,
-      products,
+      products: productsWithDetails,
       message: "Product(s) found"
     });
 

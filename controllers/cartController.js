@@ -2,9 +2,14 @@
 import mongoose from "mongoose";
 import { Cart } from '../models/cartModel.js';
 import { Products } from '../models/productModel.js';
+import { Coupon } from '../models/couponModel.js';
+import { calculateCouponDiscount } from './couponController.js';
 
 // compute effective price helper (product > subcategory > category)
 const computeEffectivePrice = (p) => {
+  if (p.isCallForPrice) {
+    return 0;
+  }
   const price = Number(p.productPrice) || 0;
   const prodDisc = Number(p.discountPercentage) || 0;
   const subDisc = p.subCategory ? Number(p.subCategory.discountPercentage || 0) : 0;
@@ -19,10 +24,31 @@ const computeEffectivePrice = (p) => {
   return effective;
 };
 
-// Helper: recalc totals
-const recalcCart = (cart) => {
+// Helper: recalc totals and re-validate coupon
+const recalcCart = async (cart, userId) => {
   cart.totalItems = cart.items.reduce((sum, item) => sum + Number(item.quantity), 0);
   cart.totalPrice = cart.items.reduce((sum, item) => sum + Number(item.quantity) * Number(item.price), 0);
+
+  // If there is an applied coupon, recalculate discount
+  if (cart.appliedCoupon && cart.appliedCoupon.code) {
+    const coupon = await Coupon.findOne({ code: cart.appliedCoupon.code });
+    if (coupon) {
+      const calculation = calculateCouponDiscount(coupon, cart.totalPrice, userId);
+      if (calculation.valid) {
+        cart.appliedCoupon.discountAmount = calculation.discountAmount;
+        cart.couponDiscount = calculation.discountAmount;
+      } else {
+        // Clear coupon if it became invalid or fell below minOrderAmount
+        cart.appliedCoupon = { code: null, discountType: null, discountValue: 0, discountAmount: 0 };
+        cart.couponDiscount = 0;
+      }
+    } else {
+      cart.appliedCoupon = { code: null, discountType: null, discountValue: 0, discountAmount: 0 };
+      cart.couponDiscount = 0;
+    }
+  } else {
+    cart.couponDiscount = 0;
+  }
 };
 
 // Get user's cart
@@ -40,8 +66,6 @@ export const getCart = async (req, res) => {
     for (const item of cart.items) {
       if (item.productId && typeof item.productId === 'object') {
         const p = item.productId;
-        // Ensure populated category/subCategory are present
-        // if not populated, fetch product with population
         if (!p.category || !p.subCategory) {
           const fresh = await Products.findById(p._id).populate('category').populate('subCategory');
           if (fresh) {
@@ -53,10 +77,18 @@ export const getCart = async (req, res) => {
       }
     }
 
-    recalcCart(cart);
+    await recalcCart(cart, userId);
     await cart.save();
 
-    res.status(200).json({ success: true, cart });
+    const finalAmount = Math.max(0, +(cart.totalPrice - (cart.couponDiscount || 0)).toFixed(2));
+
+    res.status(200).json({ 
+      success: true, 
+      cart,
+      subtotal: cart.totalPrice,
+      couponDiscount: cart.couponDiscount || 0,
+      finalAmount 
+    });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Error fetching cart', error: error.message });
   }
@@ -78,6 +110,15 @@ export const addToCart = async (req, res) => {
     const product = await Products.findById(productId).populate('category').populate('subCategory');
     if (!product) return res.status(404).json({ success: false, message: "Product not found" });
 
+    // Call for Price guard (#10)
+    if (product.isCallForPrice) {
+      return res.status(400).json({
+        success: false,
+        message: "This product is marked as 'Call for Price' and cannot be added to cart directly. Please contact support.",
+        callForPriceHint: product.callForPriceHint || "Please call for price and availability: +8801XXXXXXXXX"
+      });
+    }
+
     const productPrice = computeEffectivePrice(product);
     if (isNaN(productPrice)) return res.status(400).json({ success: false, message: "Product price invalid" });
 
@@ -88,7 +129,6 @@ export const addToCart = async (req, res) => {
 
     if (existingItemIndex !== -1) {
       cart.items[existingItemIndex].quantity += qty;
-      // update price in case discounts changed
       cart.items[existingItemIndex].price = productPrice;
     } else {
       cart.items.push({
@@ -100,11 +140,20 @@ export const addToCart = async (req, res) => {
       });
     }
 
-    recalcCart(cart);
+    await recalcCart(cart, userId);
     await cart.save();
     await cart.populate('items.productId');
 
-    res.status(200).json({ success: true, message: "Product added to cart", cart });
+    const finalAmount = Math.max(0, +(cart.totalPrice - (cart.couponDiscount || 0)).toFixed(2));
+
+    res.status(200).json({ 
+      success: true, 
+      message: "Product added to cart", 
+      cart,
+      subtotal: cart.totalPrice,
+      couponDiscount: cart.couponDiscount || 0,
+      finalAmount
+    });
   } catch (error) {
     res.status(500).json({ success: false, message: "Error adding to cart", error: error.message });
   }
@@ -138,14 +187,19 @@ export const updateCartItem = async (req, res) => {
 
     cart.items[itemIndex].quantity = qty;
 
-    recalcCart(cart);
+    await recalcCart(cart, userId);
     await cart.save();
     await cart.populate('items.productId');
+
+    const finalAmount = Math.max(0, +(cart.totalPrice - (cart.couponDiscount || 0)).toFixed(2));
 
     res.status(200).json({
       success: true,
       message: 'Cart updated successfully',
-      cart
+      cart,
+      subtotal: cart.totalPrice,
+      couponDiscount: cart.couponDiscount || 0,
+      finalAmount
     });
   } catch (error) {
     res.status(500).json({
@@ -170,14 +224,19 @@ export const removeFromCart = async (req, res) => {
 
     cart.items = cart.items.filter(item => item._id.toString() !== itemId);
 
-    recalcCart(cart);
+    await recalcCart(cart, userId);
     await cart.save();
     await cart.populate('items.productId');
+
+    const finalAmount = Math.max(0, +(cart.totalPrice - (cart.couponDiscount || 0)).toFixed(2));
 
     res.status(200).json({
       success: true,
       message: 'Item removed from cart',
-      cart
+      cart,
+      subtotal: cart.totalPrice,
+      couponDiscount: cart.couponDiscount || 0,
+      finalAmount
     });
   } catch (error) {
     res.status(500).json({
@@ -196,7 +255,11 @@ export const clearCart = async (req, res) => {
     if (!cart) return res.status(404).json({ success: false, message: 'Cart not found' });
 
     cart.items = [];
-    recalcCart(cart);
+    cart.appliedCoupon = { code: null, discountType: null, discountValue: 0, discountAmount: 0 };
+    cart.couponDiscount = 0;
+    cart.totalPrice = 0;
+    cart.totalItems = 0;
+
     await cart.save();
     await cart.populate('items.productId');
 
@@ -205,3 +268,116 @@ export const clearCart = async (req, res) => {
     res.status(500).json({ success: false, message: 'Error clearing cart', error: error.message });
   }
 };
+
+// User: Apply coupon to Cart (#5)
+export const applyCartCoupon = async (req, res) => {
+  try {
+    const userId = req.user._id;
+    const { code } = req.body;
+
+    if (!code) {
+      return res.status(400).json({
+        success: false,
+        message: "Coupon code is required"
+      });
+    }
+
+    const cleanCode = code.toString().trim().toUpperCase();
+    const coupon = await Coupon.findOne({ code: cleanCode });
+
+    if (!coupon) {
+      return res.status(404).json({
+        success: false,
+        message: "Invalid coupon code"
+      });
+    }
+
+    let cart = await Cart.findOne({ userId });
+    if (!cart || cart.items.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Your cart is empty"
+      });
+    }
+
+    // Refresh subtotal
+    cart.totalPrice = cart.items.reduce((sum, item) => sum + Number(item.quantity) * Number(item.price), 0);
+
+    const calculation = calculateCouponDiscount(coupon, cart.totalPrice, userId);
+    if (!calculation.valid) {
+      return res.status(400).json({
+        success: false,
+        message: calculation.message
+      });
+    }
+
+    cart.appliedCoupon = {
+      code: coupon.code,
+      discountType: coupon.discountType,
+      discountValue: coupon.discountValue,
+      discountAmount: calculation.discountAmount,
+    };
+    cart.couponDiscount = calculation.discountAmount;
+
+    await cart.save();
+    await cart.populate('items.productId');
+
+    const finalAmount = Math.max(0, +(cart.totalPrice - cart.couponDiscount).toFixed(2));
+
+    return res.status(200).json({
+      success: true,
+      message: `Coupon '${coupon.code}' applied successfully!`,
+      appliedCoupon: cart.appliedCoupon,
+      subtotal: cart.totalPrice,
+      discountAmount: cart.couponDiscount,
+      finalAmount,
+      cart
+    });
+  } catch (error) {
+    console.error("Apply Cart Coupon Error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Error applying coupon to cart",
+      error: error.message
+    });
+  }
+};
+
+// User: Remove coupon from Cart (#5)
+export const removeCartCoupon = async (req, res) => {
+  try {
+    const userId = req.user._id;
+    const cart = await Cart.findOne({ userId });
+
+    if (!cart) {
+      return res.status(404).json({
+        success: false,
+        message: "Cart not found"
+      });
+    }
+
+    cart.appliedCoupon = { code: null, discountType: null, discountValue: 0, discountAmount: 0 };
+    cart.couponDiscount = 0;
+
+    await cart.save();
+    await cart.populate('items.productId');
+
+    const finalAmount = cart.totalPrice;
+
+    return res.status(200).json({
+      success: true,
+      message: "Coupon removed from cart",
+      subtotal: cart.totalPrice,
+      finalAmount,
+      cart
+    });
+  } catch (error) {
+    console.error("Remove Cart Coupon Error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Error removing coupon from cart",
+      error: error.message
+    });
+  }
+};
+

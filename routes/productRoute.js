@@ -1,5 +1,18 @@
 import express from 'express';
-import { getProduct,getProductById , addProduct,updateProduct,deleteProduct,isAvailable,searchProducts,updateProductDiscount,removeProductDiscount,getProductDiscount,getProductCount } from '../controllers/productController.js';
+import { 
+  getProduct,
+  getProductById,
+  getProductBySlug,
+  addProduct,
+  updateProduct,
+  deleteProduct,
+  isAvailable,
+  searchProducts,
+  updateProductDiscount,
+  removeProductDiscount,
+  getProductDiscount,
+  getProductCount 
+} from '../controllers/productController.js';
 import { uploadProductImage } from '../config/multerConfig.js';
 import { adminAuthentication } from '../middleware/isAuthentication.js';
 
@@ -9,6 +22,7 @@ const router = express.Router();
 router.get('/getproduct', getProduct);
 router.get('/getproduct-admin',adminAuthentication,getProduct);
 router.get('/search', searchProducts);
+router.get('/slug/:slug', getProductBySlug);
 router.get('/getproduct/:id',getProductById);
 router.post('/addproduct',adminAuthentication,uploadProductImage.single('file'),addProduct)
 router.put('/updateproduct/:id',adminAuthentication,uploadProductImage.single('file'),updateProduct);

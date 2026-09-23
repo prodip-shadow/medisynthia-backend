@@ -17,7 +17,25 @@ const productSchema = new mongoose.Schema({
   sideEffect: { type: String },
 
   isAvailable: { type: Boolean, default: true },
-  productPrice: { type: Number, required: true },      
+  productPrice: { 
+    type: Number, 
+    required: function() { return !this.isCallForPrice; }, 
+    default: 0 
+  },      
+
+  // Call for Price fields (#10)
+  isCallForPrice: { type: Boolean, default: false },
+  callForPriceHint: { 
+    type: String, 
+    default: "Please call for price and availability: +8801XXXXXXXXX" 
+  },
+
+  // Dynamic SEO fields (#28)
+  slug: { type: String, unique: true, sparse: true, lowercase: true, trim: true },
+  metaTitle: { type: String, trim: true },
+  metaDescription: { type: String, trim: true },
+  keywords: [{ type: String, trim: true }],
+  canonicalUrl: { type: String, trim: true },
 
   // discount percentage applied specifically to this product (0-100)
   discountPercentage: { type: Number, default: 0 }
