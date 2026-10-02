@@ -55,24 +55,20 @@ export const setAdd = async (req, res) => {
 export const getAdds = async (req, res) => {
   try {
     const { bannerNumber } = req.query;
-    if (!bannerNumber) {
-      return res.status(400).json({
-        success: false,
-        message: "Banner number is required"
-      });
+    const filter = { activeStatus: true };
+
+    if (bannerNumber) {
+      filter.addNumber = Number(bannerNumber);
     }
 
-    const limit = 5;
-    const skip = (bannerNumber - 1) * limit;
-
-    const banners = await BannerAdd.find()
-      .skip(skip)
-      .limit(limit);
+    const banners = await BannerAdd.find(filter).sort({ createdAt: -1 });
 
     if (!banners || banners.length === 0) {
-      return res.status(404).json({
-        success: false,
-        message: "No banner ads found for this banner"
+      return res.status(200).json({
+        success: true,
+        message: "No active banner ads found",
+        banners: [],
+        count: 0
       });
     }
 
@@ -81,7 +77,6 @@ export const getAdds = async (req, res) => {
       message: "Banner ads retrieved successfully",
       banners,
       count: banners.length,
-      bannerNumber: Number(bannerNumber)
     });
 
   } catch (error) {

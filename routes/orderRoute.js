@@ -12,7 +12,8 @@ import {
     updateOrderByAdmin,
     updateOrderItems,
     updateShippingAddress,
-    deleteOrder
+    deleteOrder,
+    confirmOrderDelivery
 } from "../controllers/orderController.js";
 
 import { userAuthentication,adminAuthentication } from "../middleware/isAuthentication.js";
@@ -43,6 +44,7 @@ router.route('/admin/orders/create')
 
 // Update order status (separate route)
 router.put('/admin/orders/:orderId', adminAuthentication, updateOrderStatus);
+router.post('/admin/orders/:orderId/confirm-delivery', adminAuthentication, confirmOrderDelivery);
 
 // Delete order (admin only)
 router.delete('/admin/orders/:orderId', adminAuthentication, deleteOrder);

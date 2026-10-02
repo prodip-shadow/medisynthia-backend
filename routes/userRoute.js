@@ -1,5 +1,6 @@
 import express from 'express';
 import { userAuthentication } from '../middleware/isAuthentication.js';
+import { uploadProfileImage } from '../config/multerConfig.js';
 import {
   changePassword,
   forgetPassword,
@@ -16,7 +17,11 @@ import {
   getUserProfile,
   refreshUserToken,
   googleAuth,
+  getGoogleAuthUrl,
+  googleAuthCallback,
   updateUserProfile,
+  saveDiscountToProfile,
+  getSavedDiscounts,
 } from '../controllers/userController.js';
 import {
   createComment,
@@ -33,6 +38,9 @@ router.post('/verify', verification);
 router.post('/resendverify', resendVerification);
 
 router.post('/login', loginUser);
+router.post('/google-auth', googleAuth);
+router.get('/google/url', getGoogleAuthUrl);
+router.get('/google/callback', googleAuthCallback);
 router.post('/refresh-token', refreshUserToken);
 router.post('/logout', userAuthentication, logoutUser);
 router.post('/forget', forgetPassword);
@@ -40,8 +48,12 @@ router.post('/verifyotp/:email', verifyOtp);
 router.post('/changepass/:email', changePassword);
 router.put('/deleveryaddress', userAuthentication, updateDeliveryAddress);
 router.put('/updatebasicaddress', userAuthentication, updateUserBasicInfo);
-router.put('/profile', userAuthentication, updateUserProfile);
+router.put('/profile', userAuthentication, uploadProfileImage.single('file'), updateUserProfile);
 router.get('/profile', userAuthentication, getUserProfile);
+
+// Saved promo discounts (#21)
+router.post('/saved-discounts', userAuthentication, saveDiscountToProfile);
+router.get('/saved-discounts', userAuthentication, getSavedDiscounts);
 
 router.post('/comment', userAuthentication, createComment);
 router.get('/comment/:productId', getCommentsByProduct);

@@ -2,6 +2,7 @@ import mailVerification from '../email/mailVerification.js';
 import { User } from '../models/userModel.js';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
+import { OAuth2Client } from 'google-auth-library';
 import { Session } from '../models/sessionModel.js';
 import { sendOtpMail } from '../email/sendOtpMail.js';
 import { validatePasswordStrength } from '../utils/passwordUtils.js';
@@ -75,9 +76,18 @@ export const registerUser = async (req, res) => {
     let user = existingUser;
 
     if (user && !user.isVerified) {
+      const isProfileComplete = Boolean(
+        deliveryAddress?.street &&
+          deliveryAddress?.city &&
+          deliveryAddress?.state &&
+          deliveryAddress?.postalCode &&
+          deliveryAddress?.country,
+      );
+
       user.username = sanitizedUsername;
       user.password = hashedPassword;
       user.phone = sanitizedPhone;
+      user.isProfileComplete = isProfileComplete;
       user.address = {
         street: address?.street || '',
         city: address?.city || '',
@@ -97,6 +107,14 @@ export const registerUser = async (req, res) => {
       user.token = null;
       await user.save();
     } else {
+      const isProfileComplete = Boolean(
+        deliveryAddress?.street &&
+          deliveryAddress?.city &&
+          deliveryAddress?.state &&
+          deliveryAddress?.postalCode &&
+          deliveryAddress?.country,
+      );
+
       user = await User.create({
         username: sanitizedUsername,
         email: sanitizedEmail,
@@ -104,6 +122,7 @@ export const registerUser = async (req, res) => {
         phone: sanitizedPhone,
         registrationOtp,
         registrationOtpExpired,
+        isProfileComplete,
         address: {
           street: address?.street || '',
           city: address?.city || '',
@@ -443,6 +462,16 @@ export const loginUser = async (req, res) => {
       { expiresIn: '120d' },
     );
 
+    const isProfileComplete = Boolean(
+      user.deliveryAddress &&
+        user.deliveryAddress.street &&
+        user.deliveryAddress.city &&
+        user.deliveryAddress.state &&
+        user.deliveryAddress.postalCode &&
+        user.deliveryAddress.country,
+    );
+
+    user.isProfileComplete = isProfileComplete;
     user.isLoggedIn = true;
     await user.save();
 
@@ -451,6 +480,15 @@ export const loginUser = async (req, res) => {
       message: `Welcome back ${user.username}`,
       accessToken,
       refreshToken,
+      user: {
+        id: user._id,
+        email: user.email,
+        username: user.username,
+        phone: user.phone,
+        authMethod: user.authMethod,
+        isProfileComplete: user.isProfileComplete,
+        deliveryAddress: user.deliveryAddress,
+      },
     });
   } catch (err) {
     console.error(err);
@@ -684,11 +722,21 @@ export const updateDeliveryAddress = async (req, res) => {
       country: country ?? user.deliveryAddress.country,
     };
 
+    // Mark profile as complete if required delivery address fields are filled
+    user.isProfileComplete = Boolean(
+      user.deliveryAddress.street &&
+        user.deliveryAddress.city &&
+        user.deliveryAddress.state &&
+        user.deliveryAddress.postalCode &&
+        user.deliveryAddress.country,
+    );
+
     await user.save();
 
     return res.status(200).json({
       success: true,
       message: 'Delivery address updated successfully',
+      isProfileComplete: user.isProfileComplete,
       deliveryAddress: user.deliveryAddress,
     });
   } catch (error) {
@@ -784,11 +832,12 @@ export const getUserProfile = async (req, res) => {
   }
 };
 
-// Update user profile (address, deliveryAddress, etc)
+// Update user profile (username, phone, photoURL, address, deliveryAddress)
 export const updateUserProfile = async (req, res) => {
   try {
     const userId = req.user._id;
-    const { address, deliveryAddress } = req.body;
+    const { username, phone, photoURL, address, deliveryAddress } = req.body;
+    const file = req.file;
 
     const user = await User.findById(userId);
     if (!user) {
@@ -796,6 +845,17 @@ export const updateUserProfile = async (req, res) => {
         success: false,
         message: 'User not found',
       });
+    }
+
+    // Update basic info
+    if (username) user.username = username;
+    if (phone) user.phone = phone;
+
+    // Handle Profile Picture (#22)
+    if (file) {
+      user.photoURL = `/uploads/profiles/${file.filename}`;
+    } else if (photoURL) {
+      user.photoURL = photoURL;
     }
 
     // Update address if provided
@@ -839,8 +899,13 @@ export const updateUserProfile = async (req, res) => {
       success: true,
       message: 'Profile updated successfully',
       data: {
+        username: user.username,
+        email: user.email,
+        phone: user.phone,
+        photoURL: user.photoURL,
         address: user.address,
         deliveryAddress: user.deliveryAddress,
+        savedDiscounts: user.savedDiscounts,
       },
     });
   } catch (error) {
@@ -848,6 +913,73 @@ export const updateUserProfile = async (req, res) => {
       success: false,
       message: error.message,
     });
+  }
+};
+
+// Save a promo discount / coupon code to user profile (#21)
+export const saveDiscountToProfile = async (req, res) => {
+  try {
+    const userId = req.user._id;
+    const { couponCode, title, discountAmount } = req.body;
+
+    if (!couponCode) {
+      return res.status(400).json({
+        success: false,
+        message: 'Coupon code is required',
+      });
+    }
+
+    const user = await User.findById(userId);
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    // Check if already saved
+    const exists = user.savedDiscounts.some(
+      (d) => d.couponCode.toUpperCase() === couponCode.toUpperCase(),
+    );
+
+    if (exists) {
+      return res.status(400).json({
+        success: false,
+        message: 'Discount coupon already saved to your profile',
+      });
+    }
+
+    user.savedDiscounts.push({
+      couponCode: couponCode.toUpperCase(),
+      title: title || 'Special Promo Discount',
+      discountAmount: Number(discountAmount) || 0,
+      savedAt: new Date(),
+    });
+
+    await user.save();
+
+    return res.status(200).json({
+      success: true,
+      message: 'Discount coupon saved to profile successfully',
+      savedDiscounts: user.savedDiscounts,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Get saved discounts from user profile (#21)
+export const getSavedDiscounts = async (req, res) => {
+  try {
+    const userId = req.user._id;
+    const user = await User.findById(userId).select('savedDiscounts');
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    return res.status(200).json({
+      success: true,
+      savedDiscounts: user.savedDiscounts || [],
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
   }
 };
 
@@ -908,18 +1040,37 @@ export const refreshUserToken = async (req, res) => {
  */
 export const googleAuth = async (req, res) => {
   try {
-    const { idToken, name, email, photoURL } = req.body;
+    let { idToken, name, email, photoURL } = req.body;
 
     // Validate required fields
-    if (!idToken || !email || !name) {
+    if (!idToken && (!email || !name)) {
       return res.status(400).json({
         success: false,
-        message: 'Missing required fields: idToken, name, email',
+        message: 'Missing required fields: idToken or email/name',
       });
     }
 
+    // Verify token with Google OAuth Client if GOOGLE_CLIENT_ID is set
+    if (process.env.GOOGLE_CLIENT_ID && idToken) {
+      try {
+        const client = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
+        const ticket = await client.verifyIdToken({
+          idToken,
+          audience: process.env.GOOGLE_CLIENT_ID,
+        });
+        const payload = ticket.getPayload();
+        if (payload) {
+          email = payload.email || email;
+          name = payload.name || name;
+          photoURL = payload.picture || photoURL;
+        }
+      } catch (tokenError) {
+        console.warn('Google ID token verification notice:', tokenError.message);
+      }
+    }
+
     // Verify email format
-    if (!isValidEmail(email)) {
+    if (!email || !isValidEmail(email)) {
       return res.status(400).json({
         success: false,
         message: 'Invalid email format',
@@ -927,7 +1078,7 @@ export const googleAuth = async (req, res) => {
     }
 
     const sanitizedEmail = sanitizeEmail(email);
-    const sanitizedUsername = sanitizeUsername(name);
+    const sanitizedUsername = sanitizeUsername(name || email.split('@')[0]);
 
     try {
       // Check if user already exists by email
@@ -935,7 +1086,6 @@ export const googleAuth = async (req, res) => {
 
       if (user) {
         // User exists - update Google auth data
-
         user.googleId = email; // Update Google ID
         user.authMethod = 'google'; // Set auth method
 
@@ -951,7 +1101,6 @@ export const googleAuth = async (req, res) => {
         await user.save();
       } else {
         // Create new user with Google auth data
-
         user = await User.create({
           username: sanitizedUsername,
           email: sanitizedEmail,
@@ -962,6 +1111,7 @@ export const googleAuth = async (req, res) => {
           authMethod: 'google', // Set authentication method
           isVerified: true, // Google users are pre-verified
           isLoggedIn: true,
+          isProfileComplete: false, // New user needs onboarding/delivery location setup
           address: {
             street: '',
             city: '',
@@ -1024,6 +1174,8 @@ export const googleAuth = async (req, res) => {
           username: user.username,
           photoURL: user.photoURL,
           authMethod: user.authMethod,
+          isProfileComplete: user.isProfileComplete || false,
+          deliveryAddress: user.deliveryAddress,
         },
       });
     } catch (error) {
@@ -1043,3 +1195,149 @@ export const googleAuth = async (req, res) => {
     });
   }
 };
+
+/**
+ * Generate Google OAuth URL for browser login
+ */
+export const getGoogleAuthUrl = (req, res) => {
+  if (!process.env.GOOGLE_CLIENT_ID || !process.env.GOOGLE_CLIENT_SECRET) {
+    return res.status(500).json({
+      success: false,
+      message: 'GOOGLE_CLIENT_ID or GOOGLE_CLIENT_SECRET is missing in .env',
+    });
+  }
+
+  const redirectUri = `${req.protocol}://${req.get('host')}/api/user/google/callback`;
+
+  const oauth2Client = new OAuth2Client(
+    process.env.GOOGLE_CLIENT_ID,
+    process.env.GOOGLE_CLIENT_SECRET,
+    redirectUri,
+  );
+
+  const scopes = [
+    'https://www.googleapis.com/auth/userinfo.profile',
+    'https://www.googleapis.com/auth/userinfo.email',
+  ];
+
+  const url = oauth2Client.generateAuthUrl({
+    access_type: 'offline',
+    scope: scopes,
+    prompt: 'consent',
+  });
+
+  return res.status(200).json({
+    success: true,
+    message: 'Google authentication URL generated successfully',
+    url,
+  });
+};
+
+/**
+ * Handle Google OAuth Callback
+ */
+export const googleAuthCallback = async (req, res) => {
+  const { code } = req.query;
+
+  if (!code) {
+    return res.status(400).json({
+      success: false,
+      message: 'Authorization code missing in callback request',
+    });
+  }
+
+  try {
+    const redirectUri = `${req.protocol}://${req.get('host')}/api/user/google/callback`;
+    const oauth2Client = new OAuth2Client(
+      process.env.GOOGLE_CLIENT_ID,
+      process.env.GOOGLE_CLIENT_SECRET,
+      redirectUri,
+    );
+
+    const { tokens } = await oauth2Client.getToken(code);
+    oauth2Client.setCredentials(tokens);
+
+    const ticket = await oauth2Client.verifyIdToken({
+      idToken: tokens.id_token,
+      audience: process.env.GOOGLE_CLIENT_ID,
+    });
+
+    const payload = ticket.getPayload();
+    const email = sanitizeEmail(payload.email);
+    const name = sanitizeUsername(payload.name || email.split('@')[0]);
+    const photoURL = payload.picture || null;
+
+    let user = await User.findOne({ email });
+
+    if (user) {
+      user.googleId = email;
+      user.authMethod = 'google';
+      if (photoURL) user.photoURL = photoURL;
+      if (!user.isVerified) user.isVerified = true;
+      user.isLoggedIn = true;
+      await user.save();
+    } else {
+      user = await User.create({
+        username: name,
+        email,
+        password: null,
+        phone: null,
+        googleId: email,
+        photoURL,
+        authMethod: 'google',
+        isVerified: true,
+        isLoggedIn: true,
+        isProfileComplete: false,
+        address: { street: '', city: '', state: '', postalCode: '', country: 'Bangladesh' },
+        deliveryAddress: { street: '', city: '', state: '', postalCode: '', country: 'Bangladesh' },
+      });
+    }
+
+    const existingSession = await Session.findOne({ userId: user._id });
+    if (existingSession) {
+      await Session.deleteOne({ userId: user._id });
+    }
+
+    const accessToken = jwt.sign(
+      { id: user._id, email: user.email },
+      process.env.SECRET_KEY,
+      { expiresIn: '10m' },
+    );
+
+    const refreshToken = jwt.sign(
+      { id: user._id },
+      process.env.REFRESH_SECRET_KEY || process.env.SECRET_KEY,
+      { expiresIn: '120d' },
+    );
+
+    await Session.create({
+      userId: user._id,
+      refreshToken,
+      expiresAt: new Date(Date.now() + 120 * 24 * 60 * 60 * 1000),
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: 'Google authentication via URL callback successful',
+      accessToken,
+      refreshToken,
+      user: {
+        id: user._id,
+        email: user.email,
+        username: user.username,
+        photoURL: user.photoURL,
+        authMethod: user.authMethod,
+        isProfileComplete: user.isProfileComplete || false,
+        deliveryAddress: user.deliveryAddress,
+      },
+    });
+  } catch (error) {
+    console.error('Google Callback Error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to complete Google authentication via callback',
+      error: error.message,
+    });
+  }
+};
+

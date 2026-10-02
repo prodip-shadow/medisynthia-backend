@@ -3,12 +3,13 @@ import { SubCategory } from "../models/subCategoryModel.js";
 import { Products } from "../models/productModel.js";
 import fs from "fs";
 import path from "path";
+import { slugify } from "../utils/seoHelper.js";
 
 const CATEGORY_DIR = path.resolve("uploads/subCategory");
 
 export const addSubCategory = async (req, res) => {
   try {
-    const { name, category, description, discountPercentage } = req.body;
+    const { name, category, description, discountPercentage, slug } = req.body;
     const file = req.file;
 
     if (category && !mongoose.Types.ObjectId.isValid(category)) {
@@ -20,8 +21,11 @@ export const addSubCategory = async (req, res) => {
       imageUrl = `/uploads/subCategory/${file.filename}`;
     }
 
+    const generatedSlug = slug ? slugify(slug) : slugify(name);
+
     const subCategory = new SubCategory({
       name,
+      slug: generatedSlug,
       category,
       description,
       discountPercentage: discountPercentage || 0,
@@ -29,7 +33,6 @@ export const addSubCategory = async (req, res) => {
     });
 
     await subCategory.save();
-    
 
     res.status(201).json({
       success: true,
@@ -97,6 +100,55 @@ export const getSubCategory = async (req, res) => {
 };
 
 // -------------------------
+// Get Single Subcategory by Slug or ID with Paginated Products (For Subcategory Page)
+// -------------------------
+export const getSubCategoryBySlug = async (req, res) => {
+  try {
+    const { slug } = req.params;
+    const page = parseInt(req.query.page) || 1;
+    const limit = parseInt(req.query.limit) || 20;
+    const skip = (page - 1) * limit;
+
+    let subCategory = await SubCategory.findOne({ slug: slug.toLowerCase() }).populate("category");
+    if (!subCategory && mongoose.Types.ObjectId.isValid(slug)) {
+      subCategory = await SubCategory.findById(slug).populate("category");
+    }
+
+    if (!subCategory) {
+      return res.status(404).json({
+        success: false,
+        message: "Subcategory not found",
+      });
+    }
+
+    const products = await Products.find({ subCategory: subCategory._id })
+      .skip(skip)
+      .limit(limit)
+      .populate("category")
+      .populate("subCategory")
+      .sort({ createdAt: -1 });
+
+    const totalProducts = await Products.countDocuments({ subCategory: subCategory._id });
+
+    res.status(200).json({
+      success: true,
+      subCategory,
+      page,
+      limit,
+      totalProducts,
+      totalPages: Math.ceil(totalProducts / limit),
+      products,
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: "Error fetching subcategory details",
+      error: error.message,
+    });
+  }
+};
+
+// -------------------------
 // Get Subcategories by Category
 // -------------------------
 export const getSubCategoriesByCategory = async (req, res) => {
@@ -130,7 +182,7 @@ export const getSubCategoriesByCategory = async (req, res) => {
 export const updateSubCategory = async (req, res) => {
   try {
     const { id } = req.params;
-    const { name, category, description } = req.body;
+    const { name, category, description, slug } = req.body;
     const discountPercentage =
       req.body.discountPercentage !== undefined
         ? Number(req.body.discountPercentage)
@@ -162,7 +214,11 @@ export const updateSubCategory = async (req, res) => {
       subCategory.imageUrl = `/uploads/subCategory/${file.filename}`;
     }
 
-    if (name) subCategory.name = name;
+    if (name) {
+      subCategory.name = name;
+      if (!slug) subCategory.slug = slugify(name);
+    }
+    if (slug) subCategory.slug = slugify(slug);
     if (category) subCategory.category = category;
     if (description) subCategory.description = description;
 

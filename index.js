@@ -22,6 +22,11 @@ import contactRoute from './routes/contactRoute.js';
 import supplierRoute from './routes/supplierRoute.js';
 import genericRoute from './routes/genericRoute.js';
 import couponRoute from './routes/couponRoute.js';
+import notificationRoute from './routes/notificationRoute.js';
+import retailerRoute from './routes/retailerRoute.js';
+import medicineApplicationRoute from './routes/medicineApplicationRoute.js';
+import storeOwnerProductRoute from './routes/storeOwnerProductRoute.js';
+import recommendationRoute from './routes/recommendationRoute.js';
 
 // Import socket handler
 import setupChatHandlers from "./socketHandlers/chatHandler.js";
@@ -81,6 +86,11 @@ app.use('/supplier', supplierRoute);
 app.use('/generic', genericRoute);
 app.use('/api/chat', chatRoute);
 app.use('/coupon', couponRoute);
+app.use('/notification', notificationRoute);
+app.use('/retailer', retailerRoute);
+app.use('/medicine-application', medicineApplicationRoute);
+app.use('/store-owner-product', storeOwnerProductRoute);
+app.use('/recommendation', recommendationRoute);
 app.use('/', contactRoute);
 
 // Global error handling middleware

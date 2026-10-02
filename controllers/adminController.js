@@ -958,3 +958,168 @@ export const refreshAdminToken = async (req, res) => {
     });
   }
 };
+
+// ================= SUPER ADMIN 2FA DELETE ADMIN =================
+
+// Step 1: Super Admin requests 2FA OTP to delete an admin account
+export const requestDeleteAdminOtp = async (req, res) => {
+  try {
+    const superAdminId = req.admin;
+    const { targetAdminId, password } = req.body;
+
+    if (!targetAdminId || !password) {
+      return res.status(400).json({
+        success: false,
+        message: 'Target Admin ID and Super Admin password are required',
+      });
+    }
+
+    const superAdmin = await Admin.findById(superAdminId);
+    if (!superAdmin) {
+      return res.status(404).json({ success: false, message: 'Super Admin not found' });
+    }
+
+    // Verify Super Admin privilege (role check or env SUPER_ADMIN_EMAIL check)
+    const isSuper = superAdmin.role === 'super_admin' || superAdmin.email === process.env.SUPER_ADMIN_EMAIL;
+    if (!isSuper) {
+      return res.status(403).json({
+        success: false,
+        message: 'Access denied. Only Super Admin can request admin deletion.',
+      });
+    }
+
+    // Verify Super Admin password credential
+    const matchPass = await bcrypt.compare(password, superAdmin.password);
+    if (!matchPass) {
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid Super Admin password credential',
+      });
+    }
+
+    // Prevent Super Admin from deleting themselves
+    if (superAdmin._id.toString() === targetAdminId.toString()) {
+      return res.status(400).json({
+        success: false,
+        message: 'Super Admin cannot delete their own account',
+      });
+    }
+
+    // Verify target admin exists
+    const targetAdmin = await Admin.findById(targetAdminId);
+    if (!targetAdmin) {
+      return res.status(404).json({ success: false, message: 'Target Admin not found' });
+    }
+
+    // Generate 6-digit delete OTP (valid for 5 minutes)
+    const deleteOtp = Math.floor(100000 + Math.random() * 900000).toString();
+    const deleteOtpExpired = new Date(Date.now() + 5 * 60 * 1000);
+
+    superAdmin.deleteOtp = deleteOtp;
+    superAdmin.deleteOtpExpired = deleteOtpExpired;
+    await superAdmin.save();
+
+    // Send 2FA OTP to Super Admin email
+    await sendOtpMailAdmin(superAdmin.email, deleteOtp, superAdmin.username);
+
+    return res.status(200).json({
+      success: true,
+      message: `Step 1 complete. Security 2FA OTP sent to Super Admin email (${superAdmin.email})`,
+      targetAdmin: {
+        id: targetAdmin._id,
+        username: targetAdmin.username,
+        email: targetAdmin.email,
+      },
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Step 2: Confirm 2FA OTP & Password to delete admin account permanently
+export const deleteAdminWith2FA = async (req, res) => {
+  try {
+    const superAdminId = req.admin;
+    const { targetAdminId, password, otp } = req.body;
+
+    if (!targetAdminId || !password || !otp) {
+      return res.status(400).json({
+        success: false,
+        message: 'Target Admin ID, Super Admin password, and 2FA OTP are required',
+      });
+    }
+
+    const superAdmin = await Admin.findById(superAdminId);
+    if (!superAdmin) {
+      return res.status(404).json({ success: false, message: 'Super Admin not found' });
+    }
+
+    // Verify Super Admin privilege
+    const isSuper = superAdmin.role === 'super_admin' || superAdmin.email === process.env.SUPER_ADMIN_EMAIL;
+    if (!isSuper) {
+      return res.status(403).json({
+        success: false,
+        message: 'Access denied. Only Super Admin can delete admins.',
+      });
+    }
+
+    // 1. Verify credential (Password)
+    const matchPass = await bcrypt.compare(password, superAdmin.password);
+    if (!matchPass) {
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid Super Admin password credential',
+      });
+    }
+
+    // 2. Verify 2FA OTP
+    if (!superAdmin.deleteOtp || !superAdmin.deleteOtpExpired) {
+      return res.status(400).json({
+        success: false,
+        message: 'Deletion 2FA OTP not requested or expired. Please request OTP first.',
+      });
+    }
+
+    if (superAdmin.deleteOtpExpired < new Date()) {
+      return res.status(400).json({
+        success: false,
+        message: '2FA OTP has expired. Please request a new OTP.',
+      });
+    }
+
+    if (superAdmin.deleteOtp !== otp.toString().trim()) {
+      return res.status(400).json({
+        success: false,
+        message: 'Incorrect 2FA OTP code. Deletion cancelled.',
+      });
+    }
+
+    // Target Admin check & Delete
+    const targetAdmin = await Admin.findById(targetAdminId);
+    if (!targetAdmin) {
+      return res.status(404).json({ success: false, message: 'Target Admin not found' });
+    }
+
+    if (targetAdmin._id.toString() === superAdmin._id.toString()) {
+      return res.status(400).json({
+        success: false,
+        message: 'Super Admin cannot delete their own account',
+      });
+    }
+
+    // Perform deletion & reset 2FA OTP
+    await Admin.findByIdAndDelete(targetAdminId);
+
+    superAdmin.deleteOtp = null;
+    superAdmin.deleteOtpExpired = null;
+    await superAdmin.save();
+
+    return res.status(200).json({
+      success: true,
+      message: `Admin '${targetAdmin.username}' (${targetAdmin.email}) deleted permanently with 2-step verification.`,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+

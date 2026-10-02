@@ -1,4 +1,4 @@
-import { adminLoggedIn, adminOTPVerify, blockUser, blockAdmin, changePassword, forgetPassword, getAllAdmins, getAdminById, getAdminStats, getAllUser, logoutAdmin, registerAdmin, resendOtp, searchAdmin, searchUser, unblockUser, unblockAdmin, verification, verifyOtp, resendMailForVerification, refreshAdminToken } from '../controllers/adminController.js';
+import { adminLoggedIn, adminOTPVerify, blockUser, blockAdmin, changePassword, forgetPassword, getAllAdmins, getAdminById, getAdminStats, getAllUser, logoutAdmin, registerAdmin, resendOtp, searchAdmin, searchUser, unblockUser, unblockAdmin, verification, verifyOtp, resendMailForVerification, refreshAdminToken, requestDeleteAdminOtp, deleteAdminWith2FA } from '../controllers/adminController.js';
 import { replyToComment, getCommentsByProductAdmin } from '../controllers/commentComtroller.js';
 
 import express from 'express'
@@ -56,10 +56,16 @@ router.get('/admin/:id', adminAuthentication, getAdminById);
 router.patch('/block-admin/:adminId', adminAuthentication, blockAdmin);
 router.patch('/unblock-admin/:adminId', adminAuthentication, unblockAdmin);
 router.get('/admin-stats', adminAuthentication, getAdminStats);
-// comment check as a admin
-router.post("/comment/reply/:commentId",adminAuthentication,replyToComment)
-router.get("/comment/:productId",adminAuthentication, getCommentsByProduct);
-router.put("/comment/:id",adminAuthentication, updateComment);
+router.post('/delete-request-otp', adminAuthentication, requestDeleteAdminOtp);
+router.post('/delete-confirm-2fa', adminAuthentication, deleteAdminWith2FA);
+import { replyToComment, getCommentsByProductAdmin, toggleApproveComment } from '../controllers/commentComtroller.js';
+import { getCommentsByProduct,updateComment,deleteComment } from '../controllers/commentComtroller.js';
+
+// ================= COMMENT MANAGEMENT ROUTES =================
+router.post("/comment/reply/:commentId", adminAuthentication, replyToComment);
+router.get("/comment/:productId", adminAuthentication, getCommentsByProductAdmin);
+router.patch("/comment/approve/:commentId", adminAuthentication, toggleApproveComment);
+router.put("/comment/:id", adminAuthentication, updateComment);
 router.delete("/comment/:id", adminAuthentication, deleteComment);
 
 // ================= COUPON MANAGEMENT ROUTES =================

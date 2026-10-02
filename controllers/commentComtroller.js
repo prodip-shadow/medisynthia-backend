@@ -1,5 +1,35 @@
 import { Comment } from "../models/commentModel.js"; 
+import { Products } from "../models/productModel.js";
 
+// Helper to recalculate average rating & review count for a product
+const recalculateProductRating = async (productId) => {
+  try {
+    const stats = await Comment.aggregate([
+      { $match: { productId: new Products.base.Types.ObjectId(productId.toString()), isDeleted: false, isApproved: true } },
+      {
+        $group: {
+          _id: "$productId",
+          totalReviews: { $sum: 1 },
+          avgRating: { $avg: "$rating" }
+        }
+      }
+    ]);
+
+    if (stats.length > 0) {
+      await Products.findByIdAndUpdate(productId, {
+        totalReviews: stats[0].totalReviews,
+        averageRating: parseFloat(stats[0].avgRating.toFixed(1))
+      });
+    } else {
+      await Products.findByIdAndUpdate(productId, {
+        totalReviews: 0,
+        averageRating: 0
+      });
+    }
+  } catch (err) {
+    console.error("Error recalculating product rating:", err);
+  }
+};
 
 export const createComment = async (req, res) => {
   try {
@@ -21,7 +51,7 @@ export const createComment = async (req, res) => {
       });
     }
 
-    // prevent duplicate comment (if index not enough)
+    // prevent duplicate comment
     const alreadyCommented = await Comment.findOne({ userId, productId });
 
     if (alreadyCommented) {
@@ -37,6 +67,8 @@ export const createComment = async (req, res) => {
       content,
       rating,
     });
+
+    await recalculateProductRating(productId);
 
     res.status(201).json({
       success: true,
@@ -126,6 +158,7 @@ export const updateComment = async (req, res) => {
     if (rating) comment.rating = rating;
 
     await comment.save();
+    await recalculateProductRating(comment.productId);
 
     res.status(200).json({
       success: true,
@@ -166,6 +199,7 @@ export const deleteComment = async (req, res) => {
 
     comment.isDeleted = true;
     await comment.save();
+    await recalculateProductRating(comment.productId);
 
     res.status(200).json({
       success: true,
@@ -228,5 +262,27 @@ export const replyToComment = async (req, res) => {
       message: "Failed to add reply",
       error: error.message,
     });
+  }
+};
+
+export const toggleApproveComment = async (req, res) => {
+  try {
+    const { commentId } = req.params;
+    const comment = await Comment.findById(commentId);
+    if (!comment) {
+      return res.status(404).json({ success: false, message: "Comment not found" });
+    }
+
+    comment.isApproved = !comment.isApproved;
+    await comment.save();
+    await recalculateProductRating(comment.productId);
+
+    res.status(200).json({
+      success: true,
+      message: `Comment approval set to ${comment.isApproved}`,
+      data: comment,
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: "Error approving comment", error: error.message });
   }
 };

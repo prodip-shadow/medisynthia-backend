@@ -1,0 +1,199 @@
+import { Notification } from "../models/notificationModel.js";
+
+// Helper function to create and save notification in DB
+export const createNotificationHelper = async ({ recipient, recipientRole = "user", title, message, type = "system", link = "", metadata = null }) => {
+  try {
+    const notification = await Notification.create({
+      recipient,
+      recipientRole,
+      title,
+      message,
+      type,
+      link,
+      metadata,
+    });
+    return notification;
+  } catch (error) {
+    console.error("Error creating notification helper:", error);
+    return null;
+  }
+};
+
+// Get notifications for logged-in user or admin
+export const getUserNotifications = async (req, res) => {
+  try {
+    const userId = req.user?._id;
+    const userRole = req.user?.role || "user";
+    const page = parseInt(req.query.page) || 1;
+    const limit = parseInt(req.query.limit) || 20;
+    const skip = (page - 1) * limit;
+
+    let filter = {};
+    if (userRole === "admin") {
+      filter = {
+        $or: [
+          { recipient: userId },
+          { recipientRole: "admin" },
+          { recipientRole: "all" },
+        ],
+      };
+    } else {
+      filter = {
+        $or: [
+          { recipient: userId },
+          { recipientRole: "all" },
+        ],
+      };
+    }
+
+    const notifications = await Notification.find(filter)
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limit);
+
+    const totalNotifications = await Notification.countDocuments(filter);
+    const unreadCount = await Notification.countDocuments({ ...filter, isRead: false });
+
+    res.status(200).json({
+      success: true,
+      unreadCount,
+      totalNotifications,
+      page,
+      limit,
+      totalPages: Math.ceil(totalNotifications / limit),
+      notifications,
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: "Failed to fetch notifications",
+      error: error.message,
+    });
+  }
+};
+
+// Get unread notification count
+export const getUnreadNotificationCount = async (req, res) => {
+  try {
+    const userId = req.user?._id;
+    const userRole = req.user?.role || "user";
+
+    let filter = { isRead: false };
+    if (userRole === "admin") {
+      filter.$or = [
+        { recipient: userId },
+        { recipientRole: "admin" },
+        { recipientRole: "all" },
+      ];
+    } else {
+      filter.$or = [
+        { recipient: userId },
+        { recipientRole: "all" },
+      ];
+    }
+
+    const unreadCount = await Notification.countDocuments(filter);
+
+    res.status(200).json({
+      success: true,
+      unreadCount,
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: "Failed to fetch unread notification count",
+      error: error.message,
+    });
+  }
+};
+
+// Mark single notification as read
+export const markNotificationAsRead = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const notification = await Notification.findById(id);
+
+    if (!notification) {
+      return res.status(404).json({
+        success: false,
+        message: "Notification not found",
+      });
+    }
+
+    notification.isRead = true;
+    await notification.save();
+
+    res.status(200).json({
+      success: true,
+      message: "Notification marked as read",
+      notification,
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: "Failed to mark notification as read",
+      error: error.message,
+    });
+  }
+};
+
+// Mark all notifications as read
+export const markAllNotificationsAsRead = async (req, res) => {
+  try {
+    const userId = req.user?._id;
+    const userRole = req.user?.role || "user";
+
+    let filter = { isRead: false };
+    if (userRole === "admin") {
+      filter.$or = [
+        { recipient: userId },
+        { recipientRole: "admin" },
+        { recipientRole: "all" },
+      ];
+    } else {
+      filter.$or = [
+        { recipient: userId },
+        { recipientRole: "all" },
+      ];
+    }
+
+    await Notification.updateMany(filter, { $set: { isRead: true } });
+
+    res.status(200).json({
+      success: true,
+      message: "All notifications marked as read",
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: "Failed to mark all notifications as read",
+      error: error.message,
+    });
+  }
+};
+
+// Delete notification
+export const deleteNotification = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const notification = await Notification.findByIdAndDelete(id);
+
+    if (!notification) {
+      return res.status(404).json({
+        success: false,
+        message: "Notification not found",
+      });
+    }
+
+    res.status(200).json({
+      success: true,
+      message: "Notification deleted successfully",
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: "Failed to delete notification",
+      error: error.message,
+    });
+  }
+};

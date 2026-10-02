@@ -90,19 +90,31 @@ const orderSchema = new mongoose.Schema({
     type: String
   },
   carrier: {
+    type: String,
+    default: 'Internal Courier'
+  },
+  deliveryNotes: {
+    type: String,
+    default: ''
+  },
+  // Delivery OTP confirmation (#23)
+  deliveryOtp: {
     type: String
   }
 }, {
   timestamps: true
 });
 
-// Generate order ID before saving
-orderSchema.pre('save', function(next) {
+// Generate order ID and Delivery OTP before saving
+orderSchema.pre('save', function (next) {
   if (!this.orderId) {
-    // Use timestamp + random suffix to avoid duplicates
     const timestamp = Date.now();
     const random = Math.floor(Math.random() * 1000);
     this.orderId = `ORD${timestamp}${random}`;
+  }
+  if (!this.deliveryOtp) {
+    // Generate 6-digit numeric OTP for delivery confirmation
+    this.deliveryOtp = Math.floor(100000 + Math.random() * 900000).toString();
   }
   next();
 });

@@ -1,9 +1,56 @@
 import Chat from "../models/chatModel.js";
+import { createNotificationHelper } from "../controllers/notificationController.js";
+
+let globalIO = null;
+
+export const getIO = () => globalIO;
+
+// Helper to broadcast live notification via Socket.IO
+export const broadcastLiveNotification = async ({ recipientId, recipientRole = "user", title, message, type = "system", link = "", metadata = null }) => {
+  try {
+    // 1. Save notification to Database
+    const savedNotification = await createNotificationHelper({
+      recipient: recipientId,
+      recipientRole,
+      title,
+      message,
+      type,
+      link,
+      metadata,
+    });
+
+    if (!globalIO) return savedNotification;
+
+    const payload = {
+      notification: savedNotification,
+      title,
+      message,
+      type,
+      link,
+      metadata,
+      createdAt: savedNotification ? savedNotification.createdAt : new Date(),
+    };
+
+    // 2. Emit live socket event to target recipient/room
+    if (recipientId) {
+      globalIO.to(recipientId.toString()).emit("receiveLiveNotification", payload);
+    } else if (recipientRole === "admin") {
+      globalIO.to("admin").emit("receiveLiveNotification", payload);
+    } else {
+      globalIO.emit("receiveLiveNotification", payload); // Broadcast to all
+    }
+
+    return savedNotification;
+  } catch (error) {
+    console.error("Error broadcasting live notification:", error);
+    return null;
+  }
+};
 
 const setupChatHandlers = (io) => {
-  io.on("connection", (socket) => {
-    
+  globalIO = io;
 
+  io.on("connection", (socket) => {
     // Handle errors
     socket.on("error", (error) => {
       console.error("Socket error:", error);
@@ -11,11 +58,31 @@ const setupChatHandlers = (io) => {
 
     // User joins their personal channel
     socket.on("joinUser", (userId) => {
-      socket.join(userId);
+      if (userId) {
+        socket.join(userId.toString());
 
-      // If this is an admin joining, also join the 'admin' room for receiving messages
-      if (userId === 'admin') {
-        socket.join('admin');
+        // If this is an admin joining, also join the 'admin' room for receiving messages & notifications
+        if (userId === 'admin' || userId === 'super_admin') {
+          socket.join('admin');
+        }
+      }
+    });
+
+    // Handle live custom notification event from client
+    socket.on("sendLiveNotification", async (data) => {
+      try {
+        const { recipientId, recipientRole, title, message, type, link, metadata } = data;
+        await broadcastLiveNotification({
+          recipientId,
+          recipientRole,
+          title,
+          message,
+          type,
+          link,
+          metadata,
+        });
+      } catch (err) {
+        console.error("Socket live notification error:", err);
       }
     });
 
@@ -45,7 +112,7 @@ const setupChatHandlers = (io) => {
         await chatMessage.save();
 
         // Emit to the receiver
-        io.to(receiverId).emit("receiveDirectMessage", {
+        io.to(receiverId.toString()).emit("receiveDirectMessage", {
           _id: chatMessage._id,
           senderId,
           receiverId,
@@ -55,7 +122,6 @@ const setupChatHandlers = (io) => {
         });
 
         // Also emit to admin channel if message is being sent to "admin"
-        // This ensures admins receive messages even if they joined with their actual ID
         if (receiverId === 'admin') {
           io.to('admin').emit("receiveDirectMessage", {
             _id: chatMessage._id,
@@ -109,7 +175,7 @@ const setupChatHandlers = (io) => {
         await chatMessage.save();
 
         // Emit to the receiver
-        io.to(receiverId).emit("receiveDirectMessage", {
+        io.to(receiverId.toString()).emit("receiveDirectMessage", {
           _id: chatMessage._id,
           senderId,
           receiverId,

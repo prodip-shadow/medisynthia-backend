@@ -45,14 +45,14 @@ export const computeEffectivePrice = (p) => {
 export const getProduct = async (req, res) => {
   try {
     const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 100;
+    const limit = parseInt(req.query.limit) || 20;
     const category = req.query.category;
     const subCategory = req.query.subCategory;
     const search = req.query.search;
     const exclude = req.query.exclude;
     const productGeneric = req.query.productGeneric;
-    const isAvailable = req.query.isAvailable; // Add availability filter
-    const isCallForPrice = req.query.isCallForPrice; // Optional filter
+    const isAvailable = req.query.isAvailable;
+    const isCallForPrice = req.query.isCallForPrice;
 
     const skip = (page - 1) * limit;
 
@@ -64,15 +64,12 @@ export const getProduct = async (req, res) => {
     if (search) {
       filter.productName = { $regex: `\\b${search}`, $options: 'i' };
     }
-    // Add availability filter
     if (isAvailable !== undefined && isAvailable !== null && isAvailable !== '') {
       filter.isAvailable = isAvailable === 'true';
     }
-    // Filter for call-for-price if requested
     if (isCallForPrice !== undefined && isCallForPrice !== null && isCallForPrice !== '') {
       filter.isCallForPrice = isCallForPrice === 'true';
     }
-    // Exclude current product by ID
     if (exclude && mongoose.Types.ObjectId.isValid(exclude)) {
       filter._id = { $ne: new mongoose.Types.ObjectId(exclude) };
     }
@@ -83,6 +80,8 @@ export const getProduct = async (req, res) => {
       .populate('category')
       .populate('subCategory')
       .populate('productGeneric')
+      .populate('createdBy', 'username')
+      .populate('updatedBy', 'username')
       .sort({ createdAt: -1 });
     const total = await Products.countDocuments(filter);
 
@@ -100,10 +99,20 @@ export const getProduct = async (req, res) => {
     const productsWithDetails = products.map(p => {
       const priceInfo = computeEffectivePrice(p);
       const seo = buildProductSeo(p);
+      const formattedDetails = {
+        isMedicine: p.isMedicine || false,
+        dosageForm: p.dosageForm || p.dose || '',
+        packSize: p.packSize || '',
+        strength: p.strength || '',
+        prescriptionRequired: p.prescriptionRequired || false,
+        manufacturer: p.manufacturer || p.productSupplierName || '',
+        sideEffect: p.sideEffect || '',
+      };
       return { 
         ...p.toObject(), 
         priceInfo,
-        seo 
+        seo,
+        formattedDetails
       };
     });
 
@@ -137,7 +146,9 @@ export const getProductById = async (req, res) => {
       .populate("category")
       .populate("subCategory")
       .populate("supplier")
-      .populate("productGeneric");
+      .populate("productGeneric")
+      .populate("createdBy", "username email phone")
+      .populate("updatedBy", "username email phone");
 
     if (!product) {
       return res.status(404).json({
@@ -372,6 +383,10 @@ export const addProduct = async (req, res) => {
       metaDescription: data.metaDescription?.trim() || undefined,
       keywords: keywordsArr.length > 0 ? keywordsArr : undefined,
       canonicalUrl: data.canonicalUrl?.trim() || undefined,
+
+      // Editor tracking (#16)
+      createdBy: req.admin || undefined,
+      updatedBy: req.admin || undefined,
     });
 
     const priceInfo = computeEffectivePrice(newProduct);
@@ -511,6 +526,11 @@ export const updateProduct = async (req, res) => {
       updatedFields.productImgUrl = `/uploads/products/${req.file.filename}`;
     }
 
+    // Record editor who updated the product (#16)
+    if (req.admin) {
+      updatedFields.updatedBy = req.admin;
+    }
+
     // Remove undefined keys so MongoDB won't overwrite fields with undefined
     Object.keys(updatedFields).forEach(
       (key) => updatedFields[key] === undefined && delete updatedFields[key]
@@ -520,7 +540,9 @@ export const updateProduct = async (req, res) => {
       id,
       { $set: updatedFields },
       { new: true, runValidators: true }
-    );
+    )
+      .populate("createdBy", "username email phone")
+      .populate("updatedBy", "username email phone");
 
     const priceInfo = computeEffectivePrice(updatedProduct);
     const seo = buildProductSeo(updatedProduct);
@@ -599,6 +621,9 @@ export const isAvailable = async (req, res) => {
       });
     }
     product.isAvailable = !product.isAvailable;
+    if (req.admin) {
+      product.updatedBy = req.admin;
+    }
     await product.save();
 
     return res.status(200).json({
@@ -652,6 +677,9 @@ export const updateProductDiscount = async (req, res) => {
     }
 
     product.discountPercentage = discount;
+    if (req.admin) {
+      product.updatedBy = req.admin;
+    }
     await product.save();
 
     return res.status(200).json({
@@ -689,6 +717,9 @@ export const removeProductDiscount = async (req, res) => {
     }
 
     product.discountPercentage = 0;
+    if (req.admin) {
+      product.updatedBy = req.admin;
+    }
     await product.save();
 
     return res.status(200).json({
@@ -769,6 +800,10 @@ export const getProductDiscount = async (req, res) => {
 export const searchProducts = async (req, res) => {
   try {
     const search = req.query.search?.trim();
+    const page = parseInt(req.query.page) || 1;
+    const limit = parseInt(req.query.limit) || 20;
+    const skip = (page - 1) * limit;
+
     if (!search) {
       return res.status(400).json({
         success: false,
@@ -776,18 +811,29 @@ export const searchProducts = async (req, res) => {
       });
     }
 
-     const products = await Products.find({
-          $or: [
-            { productName: { $regex: `^${search}`, $options: "i" } },
-            { productGeneric: { $regex: `^${search}`, $options: "i" } },
-            
-          ]
-        }).limit(20);
+    const searchQuery = {
+      $or: [
+        { productName: { $regex: `^${search}`, $options: "i" } },
+        { productGeneric: { $regex: `^${search}`, $options: "i" } },
+      ]
+    };
+
+    const products = await Products.find(searchQuery)
+      .skip(skip)
+      .limit(limit)
+      .populate('category')
+      .populate('subCategory');
+
+    const totalProducts = await Products.countDocuments(searchQuery);
 
     if (products.length === 0) {
       return res.status(404).json({
         success: false,
         message: "No products found",
+        page,
+        limit,
+        totalProducts: 0,
+        totalPages: 0,
         callForPriceHint: "Can't find the medicine you're looking for? Call our hotline for price and special order availability: +8801XXXXXXXXX"
       });
     }
@@ -795,15 +841,29 @@ export const searchProducts = async (req, res) => {
     const productsWithDetails = products.map(p => {
       const priceInfo = computeEffectivePrice(p);
       const seo = buildProductSeo(p);
+      const formattedDetails = {
+        isMedicine: p.isMedicine || false,
+        dosageForm: p.dosageForm || p.dose || '',
+        packSize: p.packSize || '',
+        strength: p.strength || '',
+        prescriptionRequired: p.prescriptionRequired || false,
+        manufacturer: p.manufacturer || p.productSupplierName || '',
+        sideEffect: p.sideEffect || '',
+      };
       return {
         ...p.toObject(),
         priceInfo,
-        seo
+        seo,
+        formattedDetails
       };
     });
 
     res.status(200).json({
       success: true,
+      page,
+      limit,
+      totalProducts,
+      totalPages: Math.ceil(totalProducts / limit),
       products: productsWithDetails,
       message: "Product(s) found"
     });

@@ -41,5 +41,24 @@ export const uploadProductImage = multer({
     fileFilter: productFileFilter
 });
 
+// Profile images storage - save to uploads/profiles/
+const profileStorage = multer.diskStorage({
+    destination: (req, file, cb) => {
+        const profileDir = path.join(__dirname, "../uploads/profiles");
+        if (!fs.existsSync(profileDir)) {
+            fs.mkdirSync(profileDir, { recursive: true });
+        }
+        cb(null, profileDir);
+    },
+    filename: (req, file, cb) => {
+        cb(null, Date.now() + path.extname(file.originalname));
+    }
+});
+
+export const uploadProfileImage = multer({
+    storage: profileStorage,
+    fileFilter: productFileFilter
+});
+
 // Default export for backward compatibility
 export const uploads = uploadProductImage;

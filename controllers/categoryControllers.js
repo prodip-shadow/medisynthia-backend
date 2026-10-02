@@ -1,7 +1,9 @@
 import { Category } from "../models/categoryModels.js";
-import { Products } from "../models/productModel.js"
+import { SubCategory } from "../models/subCategoryModel.js";
+import { Products } from "../models/productModel.js";
 import fs from "fs";
 import path from "path";
+import { slugify } from "../utils/seoHelper.js";
 
 
 const CATEGORY_DIR = path.join(process.cwd(), "uploads/category");
@@ -10,7 +12,7 @@ const CATEGORY_DIR = path.join(process.cwd(), "uploads/category");
 export const addCategory = async (req, res) => {
   try {
     const { name, description } = req.body;
-    const discountPercentage =Number(req.body.discountPercentage);
+    const discountPercentage = Number(req.body.discountPercentage);
 
     const file = req.file;
 
@@ -29,8 +31,11 @@ export const addCategory = async (req, res) => {
       });
     }
 
+    const generatedSlug = req.body.slug ? slugify(req.body.slug) : slugify(name);
+
     const category = new Category({
       name,
+      slug: generatedSlug,
       description,
       imageUrl: file ? `/uploads/category/${file.filename}` : null,
       discountPercentage,
@@ -42,7 +47,7 @@ export const addCategory = async (req, res) => {
       const products = await Products.find({ category: category._id });
 
       if (products.length > 0) {
-        await products.updateMany(
+        await Products.updateMany(
           { category: category._id },
           { $set: { discountPercentage } }
         );
@@ -64,23 +69,86 @@ export const addCategory = async (req, res) => {
 };
 
 
-//  Get all categories
+// Get all categories with nested subcategories
 export const getCategory = async (req, res) => {
   try {
     const categories = await Category.find().sort({ createdAt: -1 });
+    const allSubCategories = await SubCategory.find();
+
+    const categoriesWithSubs = categories.map(cat => {
+      const subCategories = allSubCategories.filter(
+        sub => sub.category && sub.category.toString() === cat._id.toString()
+      );
+      return {
+        ...cat.toObject(),
+        subCategories,
+      };
+    });
 
     res.status(200).json({
       success: true,
-      count: categories.length,
-      categories,
+      count: categoriesWithSubs.length,
+      categories: categoriesWithSubs,
     });
   } catch (error) {
     res.status(500).json({ success: false, message: "Error fetching categories", error: error.message });
   }
 };
 
+// Get single category by Slug or ID with its subcategories and paginated products (For Category Page)
+export const getCategoryBySlug = async (req, res) => {
+  try {
+    const { slug } = req.params;
+    const page = parseInt(req.query.page) || 1;
+    const limit = parseInt(req.query.limit) || 20;
+    const skip = (page - 1) * limit;
 
-//search category
+    // Search by slug first, or by ObjectId if valid
+    let category = await Category.findOne({ slug: slug.toLowerCase() });
+    if (!category && slug.match(/^[0-9a-fA-F]{24}$/)) {
+      category = await Category.findById(slug);
+    }
+
+    if (!category) {
+      return res.status(404).json({
+        success: false,
+        message: "Category not found",
+      });
+    }
+
+    // Fetch related subcategories for filter sidebar
+    const subCategories = await SubCategory.find({ category: category._id });
+
+    // Fetch products belonging to this category
+    const products = await Products.find({ category: category._id })
+      .skip(skip)
+      .limit(limit)
+      .populate('subCategory')
+      .sort({ createdAt: -1 });
+
+    const totalProducts = await Products.countDocuments({ category: category._id });
+
+    res.status(200).json({
+      success: true,
+      category,
+      subCategories,
+      page,
+      limit,
+      totalProducts,
+      totalPages: Math.ceil(totalProducts / limit),
+      products,
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: "Error fetching category details",
+      error: error.message,
+    });
+  }
+};
+
+
+// search category
 export const searchCategory = async (req, res) => {
   try {
     const q = req.params.q?.trim();
@@ -120,8 +188,8 @@ export const searchCategory = async (req, res) => {
 export const updateCategory = async (req, res) => {
   try {
     const { id } = req.params;
-    const { name, description } = req.body;
-    const discountPercentage =  Number(req.body.discountPercentage);
+    const { name, description, slug } = req.body;
+    const discountPercentage = Number(req.body.discountPercentage);
     const file = req.file;
     const category = await Category.findById(id);
     if (!category) {
@@ -137,7 +205,11 @@ export const updateCategory = async (req, res) => {
       category.imageUrl = `/uploads/category/${file.filename}`;
     }
 
-    if (name) category.name = name;
+    if (name) {
+      category.name = name;
+      if (!slug) category.slug = slugify(name);
+    }
+    if (slug) category.slug = slugify(slug);
     if (description) category.description = description;
     if (discountPercentage !== undefined) {
       if (isNaN(discountPercentage) || discountPercentage < 0 || discountPercentage > 100) {
@@ -168,7 +240,7 @@ export const updateCategory = async (req, res) => {
   }
 };
 
-//  Delete category (with image cleanup)
+// Delete category (with image cleanup)
 export const deleteCategory = async (req, res) => {
   try {
     const { id } = req.params;

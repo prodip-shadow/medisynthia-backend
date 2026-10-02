@@ -4,6 +4,7 @@ import { User } from '../models/userModel.js';
 import { Products } from '../models/productModel.js';
 import { Coupon } from '../models/couponModel.js';
 import { calculateCouponDiscount } from './couponController.js';
+import { broadcastLiveNotification } from '../socketHandlers/chatHandler.js';
 
 // Create new order
 export const createOrder = async (req, res) => {
@@ -278,6 +279,20 @@ export const createOrder = async (req, res) => {
       .populate("items.productId", "productName productImgUrl")
       .populate("userId", "name email phone");
 
+    // Trigger Live Push Notification to Admin for New Order (#20)
+    try {
+      await broadcastLiveNotification({
+        recipientRole: "admin",
+        title: "New Order Received",
+        message: `New Order #${order.orderId} placed for BDT ${finalTotalAmount}`,
+        type: "new_order",
+        link: `/admin/order/${order._id}`,
+        metadata: { orderId: order.orderId, totalAmount: finalTotalAmount }
+      });
+    } catch (notifErr) {
+      console.error("Live notification error on order creation:", notifErr);
+    }
+
     return res.status(201).json({
       success: true,
       message: "Order created successfully",
@@ -356,7 +371,7 @@ export const getOrderById = async (req, res) => {
 export const updateOrderStatus = async (req, res) => {
   try {
     const { orderId } = req.params;
-    const { orderStatus, trackingNumber, carrier } = req.body;
+    const { orderStatus, trackingNumber, carrier, otp } = req.body;
 
     const order = await Order.findOne({ orderId });
 
@@ -367,11 +382,44 @@ export const updateOrderStatus = async (req, res) => {
       });
     }
 
+    // If trying to set status to Delivered, require matching OTP if provided or enforce OTP check
+    if (orderStatus === 'Delivered') {
+      if (!otp) {
+        return res.status(400).json({
+          success: false,
+          message: "Delivery OTP is required to set status to Delivered."
+        });
+      }
+      if (order.deliveryOtp && order.deliveryOtp !== otp.toString().trim()) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid Delivery OTP! Confirmation failed."
+        });
+      }
+      order.paymentStatus = 'completed';
+      order.deliveryDate = new Date();
+    }
+
     if (orderStatus) order.orderStatus = orderStatus;
     if (trackingNumber) order.trackingNumber = trackingNumber;
     if (carrier) order.carrier = carrier;
 
     await order.save();
+
+    // Trigger Live Push Notification to User for Order Status Update (#20)
+    try {
+      await broadcastLiveNotification({
+        recipientId: order.userId,
+        recipientRole: "user",
+        title: "Order Status Updated",
+        message: `Your order #${order.orderId} status has been updated to '${order.orderStatus}'.`,
+        type: "order_status",
+        link: `/order/${order.orderId}`,
+        metadata: { orderId: order.orderId, orderStatus: order.orderStatus }
+      });
+    } catch (notifErr) {
+      console.error("Live notification error on status update:", notifErr);
+    }
 
     res.status(200).json({
       success: true,
@@ -382,6 +430,74 @@ export const updateOrderStatus = async (req, res) => {
     res.status(500).json({
       success: false,
       message: "Error updating order",
+      error: error.message
+    });
+  }
+};
+
+// Confirm order delivery using Delivery OTP (#23)
+export const confirmOrderDelivery = async (req, res) => {
+  try {
+    const { orderId } = req.params;
+    const { otp } = req.body;
+
+    if (!otp) {
+      return res.status(400).json({
+        success: false,
+        message: "Delivery OTP code is required"
+      });
+    }
+
+    const order = await Order.findOne({ orderId });
+    if (!order) {
+      return res.status(404).json({
+        success: false,
+        message: "Order not found"
+      });
+    }
+
+    if (order.orderStatus === 'Delivered') {
+      return res.status(400).json({
+        success: false,
+        message: "Order is already marked as Delivered"
+      });
+    }
+
+    if (order.deliveryOtp !== otp.toString().trim()) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid Delivery OTP! Delivery cannot be confirmed."
+      });
+    }
+
+    order.orderStatus = 'Delivered';
+    order.paymentStatus = 'completed';
+    order.deliveryDate = new Date();
+    await order.save();
+
+    try {
+      await broadcastLiveNotification({
+        recipientId: order.userId,
+        recipientRole: "user",
+        title: "Order Delivered!",
+        message: `Your order #${order.orderId} has been successfully delivered and confirmed with OTP.`,
+        type: "order_status",
+        link: `/order/${order.orderId}`,
+        metadata: { orderId: order.orderId, orderStatus: "Delivered" }
+      });
+    } catch (notifErr) {
+      console.error("Live notification error on delivery confirmation:", notifErr);
+    }
+
+    res.status(200).json({
+      success: true,
+      message: "Delivery confirmed successfully via OTP",
+      order
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: "Error confirming delivery",
       error: error.message
     });
   }

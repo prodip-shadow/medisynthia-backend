@@ -2,10 +2,10 @@ import jwt from 'jsonwebtoken';
 import dotenv from 'dotenv';
 import { User } from '../models/userModel.js';
 import { Admin } from '../models/adminModel.js';
+import { Retailer } from '../models/retailerModel.js';
 import { isTokenBlacklisted } from '../utils/tokenBlacklist.js';
 import { logoutUser } from '../controllers/userController.js';
-import { logoutAdmin } from '../controllers/adminController.js';
-
+import { Retailer } from '../models/retailerModel.js';
 dotenv.config();
 export const userAuthentication = async (req, res, next) => {
   try {
@@ -139,3 +139,37 @@ export const adminAuthentication = async (req, res, next) => {
     });
   }
 };
+
+
+export const isVerifiedSeller = async (req, res, next) => {
+  try {
+    if (!req.user || !req.user._id) {
+      return res.status(401).json({
+        success: false,
+        message: "User authentication required",
+      });
+    }
+
+    const retailer = await Retailer.findOne({
+      userId: req.user._id,
+      verificationStatus: 'approved',
+    });
+
+    if (!retailer) {
+      return res.status(403).json({
+        success: false,
+        message: "Access denied. Verified Retailer or Store Owner account is required.",
+      });
+    }
+
+    req.retailer = retailer;
+    next();
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      success: false,
+      message: "Internal Server Error",
+    });
+  }
+};
+
