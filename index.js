@@ -27,6 +27,7 @@ import retailerRoute from './routes/retailerRoute.js';
 import medicineApplicationRoute from './routes/medicineApplicationRoute.js';
 import storeOwnerProductRoute from './routes/storeOwnerProductRoute.js';
 import recommendationRoute from './routes/recommendationRoute.js';
+import userLoyaltyRoute from './routes/userLoyaltyRoute.js';
 
 // Import socket handler
 import setupChatHandlers from "./socketHandlers/chatHandler.js";
@@ -91,6 +92,7 @@ app.use('/retailer', retailerRoute);
 app.use('/medicine-application', medicineApplicationRoute);
 app.use('/store-owner-product', storeOwnerProductRoute);
 app.use('/recommendation', recommendationRoute);
+app.use('/loyalty', userLoyaltyRoute);
 app.use('/', contactRoute);
 
 // Global error handling middleware
