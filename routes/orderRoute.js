@@ -1,7 +1,9 @@
 import {
     createOrder,
+    createGuestOrder,
     getUserOrders,
     getOrderById,
+    getOrderInvoice,
     updateOrderStatus,
     cancelOrder,
     createOrderForCustomer,
@@ -21,7 +23,12 @@ import express from 'express';
 
 const router = express.Router();
 
+// Guest Order Route (No Auth required)
+router.post('/guest/create', createGuestOrder);
 
+// Invoice Routes (Public/User & Admin)
+router.get('/orders/:orderId/invoice', getOrderInvoice);
+router.get('/admin/orders/:orderId/invoice', adminAuthentication, getOrderInvoice);
 
 // Order routes
 router.route('/orders')

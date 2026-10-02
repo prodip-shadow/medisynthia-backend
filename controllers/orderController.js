@@ -5,6 +5,7 @@ import { Products } from '../models/productModel.js';
 import { Coupon } from '../models/couponModel.js';
 import { calculateCouponDiscount } from './couponController.js';
 import { broadcastLiveNotification } from '../socketHandlers/chatHandler.js';
+import { generateInvoiceHtml } from '../utils/invoiceHelper.js';
 
 // Create new order
 export const createOrder = async (req, res) => {
@@ -1164,3 +1165,244 @@ export const deleteOrder = async (req, res) => {
     });
   }
 };
+
+// Create order for Guest Users without requiring an account/login
+export const createGuestOrder = async (req, res) => {
+  try {
+    const {
+      guestInfo,
+      shippingAddress,
+      paymentMethod,
+      items,
+      couponCode,
+    } = req.body;
+
+    if (!guestInfo || !guestInfo.name || !guestInfo.phone) {
+      return res.status(400).json({
+        success: false,
+        message: "Guest name and contact phone number are required",
+      });
+    }
+
+    if (!shippingAddress || !shippingAddress.street || !shippingAddress.city || !shippingAddress.state) {
+      return res.status(400).json({
+        success: false,
+        message: "Shipping address with street, city, and state is required",
+      });
+    }
+
+    if (!paymentMethod) {
+      return res.status(400).json({
+        success: false,
+        message: "Payment method is required",
+      });
+    }
+
+    if (!items || !Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Order items are required",
+      });
+    }
+
+    const computeEffectivePrice = (p) => {
+      if (!p) return 0;
+      const price = Number(p.productPrice) || 0;
+      const prodDisc = Number(p.discountPercentage) || 0;
+      const subDisc = p.subCategory ? Number(p.subCategory.discountPercentage || 0) : 0;
+      const catDisc = p.category ? Number(p.category.discountPercentage || 0) : 0;
+      const applied = prodDisc || subDisc || catDisc;
+      return +(price * (1 - applied / 100)).toFixed(2);
+    };
+
+    let subtotal = 0;
+    const orderItems = [];
+
+    for (const item of items) {
+      const prodId = item.productId || item._id;
+      if (!prodId) continue;
+
+      const prod = await Products.findById(prodId).populate("category").populate("subCategory");
+
+      if (!prod) {
+        return res.status(404).json({
+          success: false,
+          message: `Product not found: ${prodId}`,
+        });
+      }
+
+      if (prod.isCallForPrice) {
+        return res.status(400).json({
+          success: false,
+          message: `Product '${prod.productName}' is marked as 'Call for Price' and cannot be ordered directly. Please call hotline.`,
+          callForPriceHint: prod.callForPriceHint || "Please call for price: +8801XXXXXXXXX",
+        });
+      }
+
+      const price = computeEffectivePrice(prod);
+      const qty = Number(item.quantity) || 1;
+
+      orderItems.push({
+        productId: prod._id,
+        quantity: qty,
+        price,
+        name: prod.productName || "Unnamed Product",
+        image: prod.productImgUrl || "",
+      });
+
+      subtotal += price * qty;
+    }
+
+    if (orderItems.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Order must contain at least one valid item",
+      });
+    }
+
+    // Process coupon code if provided
+    let couponDiscount = 0;
+    let appliedCouponData = { code: null, discountAmount: 0, discountType: null, discountValue: 0 };
+    let couponDoc = null;
+
+    if (couponCode) {
+      const cleanCode = couponCode.toString().trim().toUpperCase();
+      couponDoc = await Coupon.findOne({ code: cleanCode });
+      if (couponDoc) {
+        const calc = calculateCouponDiscount(couponDoc, subtotal, null);
+        if (calc.valid) {
+          couponDiscount = calc.discountAmount;
+          appliedCouponData = {
+            code: couponDoc.code,
+            discountAmount: calc.discountAmount,
+            discountType: couponDoc.discountType,
+            discountValue: couponDoc.discountValue,
+          };
+        } else {
+          return res.status(400).json({
+            success: false,
+            message: calc.message,
+          });
+        }
+      } else {
+        return res.status(404).json({
+          success: false,
+          message: `Coupon code '${couponCode}' not found`,
+        });
+      }
+    }
+
+    const deliveryCharge = 120;
+    const discountedSubtotal = Math.max(0, +(subtotal - couponDiscount).toFixed(2));
+    const finalTotalAmount = +(discountedSubtotal + deliveryCharge).toFixed(2);
+
+    const normalizedAddress = {
+      street: shippingAddress.street.trim(),
+      city: shippingAddress.city.trim(),
+      state: shippingAddress.state.trim(),
+      zipCode: (shippingAddress.zipCode || shippingAddress.postalCode || "").toString().trim(),
+      country: shippingAddress.country || "Bangladesh",
+    };
+
+    const order = await Order.create({
+      userId: null,
+      isGuestOrder: true,
+      guestInfo: {
+        name: guestInfo.name.trim(),
+        email: guestInfo.email ? guestInfo.email.trim() : "",
+        phone: guestInfo.phone.trim(),
+      },
+      items: orderItems,
+      subtotal,
+      coupon: appliedCouponData,
+      couponDiscount,
+      deliveryCharge,
+      totalAmount: finalTotalAmount,
+      shippingAddress: normalizedAddress,
+      paymentMethod,
+    });
+
+    if (couponDoc && couponDiscount > 0) {
+      try {
+        couponDoc.usedCount += 1;
+        couponDoc.usedBy.push({
+          userId: null,
+          orderId: order.orderId,
+          usedAt: new Date(),
+        });
+        await couponDoc.save();
+      } catch (couponErr) {
+        console.error("Warning: Error updating coupon usage for guest order:", couponErr.message);
+      }
+    }
+
+    // Push notification to Admin for new guest order
+    try {
+      await broadcastLiveNotification({
+        recipientRole: "admin",
+        title: "New Guest Order Received",
+        message: `New Guest Order #${order.orderId} placed by ${guestInfo.name} (${guestInfo.phone}) for BDT ${finalTotalAmount}`,
+        type: "new_order",
+        link: `/admin/order/${order._id}`,
+        metadata: { orderId: order.orderId, totalAmount: finalTotalAmount, isGuest: true },
+      });
+    } catch (notifErr) {
+      console.error("Live notification error on guest order creation:", notifErr);
+    }
+
+    return res.status(201).json({
+      success: true,
+      message: "Guest order created successfully",
+      order,
+    });
+  } catch (error) {
+    console.error("Error creating guest order:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to create guest order",
+      error: error.message,
+    });
+  }
+};
+
+// Generate and View Order Invoice
+export const getOrderInvoice = async (req, res) => {
+  try {
+    const { orderId } = req.params;
+    const format = req.query.format; // 'html' or json
+
+    const order = await Order.findOne({ orderId })
+      .populate("userId", "username name email phone")
+      .populate("items.productId", "productName productImgUrl productPrice");
+
+    if (!order) {
+      return res.status(404).json({
+        success: false,
+        message: "Order not found",
+      });
+    }
+
+    const invoiceHtml = generateInvoiceHtml(order);
+
+    if (format === 'html') {
+      res.setHeader('Content-Type', 'text/html');
+      return res.status(200).send(invoiceHtml);
+    }
+
+    return res.status(200).json({
+      success: true,
+      orderId: order.orderId,
+      order,
+      invoiceHtml,
+    });
+  } catch (error) {
+    console.error("Error generating invoice:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to generate invoice",
+      error: error.message,
+    });
+  }
+};
+
+
