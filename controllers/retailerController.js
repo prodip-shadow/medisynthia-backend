@@ -1,5 +1,7 @@
 import { Retailer } from '../models/retailerModel.js';
 import { User } from '../models/userModel.js';
+import { Products } from '../models/productModel.js';
+import { Order } from '../models/orderModel.js';
 
 // User applies to become a Retail Seller or Store Owner
 export const applyForRetailer = async (req, res) => {
@@ -231,3 +233,101 @@ export const rejectSellerAdmin = async (req, res) => {
     });
   }
 };
+
+// Admin fetches detailed history and stats for a specific retailer/store owner
+export const getRetailerHistoryAdmin = async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    const retailer = await Retailer.findById(id)
+      .populate('userId', 'username email phone photoURL isBlocked createdAt')
+      .populate('verifiedBy', 'username email');
+
+    if (!retailer) {
+      return res.status(404).json({
+        success: false,
+        message: 'Retailer profile not found',
+      });
+    }
+
+    // 1. Fetch all products listed by this retailer
+    const products = await Products.find({ storeOwner: retailer._id })
+      .select('productName productPrice isAvailable category discountPercentage averageRating totalReviews createdAt')
+      .populate('category', 'categoryName')
+      .sort({ createdAt: -1 });
+
+    const productIds = products.map(p => p._id);
+
+    // 2. Fetch all orders containing products belonging to this retailer
+    let orders = [];
+    if (productIds.length > 0) {
+      orders = await Order.find({ 'items.productId': { $in: productIds } })
+        .populate('userId', 'username email phone')
+        .sort({ createdAt: -1 });
+    }
+
+    // 3. Compute revenue, items sold, and order status breakdown for this retailer
+    let totalSalesRevenue = 0;
+    let totalItemsSold = 0;
+    const orderSummaries = orders.map(order => {
+      const retailerItems = order.items.filter(item =>
+        productIds.some(pid => pid.toString() === item.productId.toString())
+      );
+
+      const retailerOrderTotal = retailerItems.reduce((sum, item) => sum + (item.price * item.quantity), 0);
+      const itemsCount = retailerItems.reduce((sum, item) => sum + item.quantity, 0);
+
+      if (order.orderStatus !== 'Cancelled') {
+        totalSalesRevenue += retailerOrderTotal;
+        totalItemsSold += itemsCount;
+      }
+
+      return {
+        _id: order._id,
+        orderId: order.orderId,
+        orderStatus: order.orderStatus,
+        paymentStatus: order.paymentStatus,
+        paymentMethod: order.paymentMethod,
+        customer: order.userId ? {
+          username: order.userId.username,
+          email: order.userId.email,
+          phone: order.userId.phone
+        } : (order.guestInfo || { name: 'Guest' }),
+        retailerItems,
+        retailerOrderTotal,
+        totalOrderAmount: order.totalAmount,
+        createdAt: order.createdAt,
+      };
+    });
+
+    const statusCounts = {
+      pending: orders.filter(o => o.orderStatus === 'Pending').length,
+      processing: orders.filter(o => o.orderStatus === 'Processing').length,
+      shipped: orders.filter(o => o.orderStatus === 'Shipped').length,
+      delivered: orders.filter(o => o.orderStatus === 'Delivered').length,
+      cancelled: orders.filter(o => o.orderStatus === 'Cancelled').length,
+    };
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        retailer,
+        summary: {
+          totalProductsListed: products.length,
+          totalOrdersCount: orders.length,
+          totalSalesRevenue,
+          totalItemsSold,
+          orderStatusBreakdown: statusCounts,
+        },
+        products,
+        orders: orderSummaries,
+      },
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: error.message,
+    });
+  }
+};
+

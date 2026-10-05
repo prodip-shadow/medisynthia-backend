@@ -5,6 +5,7 @@ import {
   getAllSellersAdmin,
   verifySellerAdmin,
   rejectSellerAdmin,
+  getRetailerHistoryAdmin,
 } from '../controllers/retailerController.js';
 import { userAuthentication, adminAuthentication } from '../middleware/isAuthentication.js';
 
@@ -14,8 +15,9 @@ const router = express.Router();
 router.post('/apply', userAuthentication, applyForRetailer);
 router.get('/my-status', userAuthentication, getMyRetailerStatus);
 
-// ================= ADMIN VERIFICATION ROUTES =================
+// ================= ADMIN VERIFICATION & HISTORY ROUTES =================
 router.get('/admin/all', adminAuthentication, getAllSellersAdmin);
+router.get('/admin/history/:id', adminAuthentication, getRetailerHistoryAdmin);
 router.patch('/admin/verify/:id', adminAuthentication, verifySellerAdmin);
 router.patch('/admin/reject/:id', adminAuthentication, rejectSellerAdmin);
 
