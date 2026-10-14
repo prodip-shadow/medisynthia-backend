@@ -843,7 +843,28 @@ export const getAdminById = async (req, res) => {
 // Block admin
 export const blockAdmin = async (req, res) => {
   try {
+    const requesterId = req.admin;
     const adminId = req.params.adminId;
+
+    const requesterAdmin = await Admin.findById(requesterId);
+    if (!requesterAdmin) {
+      return res.status(404).json({ success: false, message: "Requester admin not found" });
+    }
+
+    const isSuper = requesterAdmin.role === 'super_admin' || requesterAdmin.email === process.env.SUPER_ADMIN_EMAIL;
+    if (!isSuper) {
+      return res.status(403).json({
+        success: false,
+        message: "Access denied. Only Super Admin can block/deactivate admins."
+      });
+    }
+
+    if (requesterAdmin._id.toString() === adminId.toString()) {
+      return res.status(400).json({
+        success: false,
+        message: "Super Admin cannot block or deactivate their own account."
+      });
+    }
 
     const admin = await Admin.findByIdAndUpdate(
       adminId,
@@ -874,7 +895,28 @@ export const blockAdmin = async (req, res) => {
 // Unblock admin
 export const unblockAdmin = async (req, res) => {
   try {
+    const requesterId = req.admin;
     const adminId = req.params.adminId;
+
+    const requesterAdmin = await Admin.findById(requesterId);
+    if (!requesterAdmin) {
+      return res.status(404).json({ success: false, message: "Requester admin not found" });
+    }
+
+    const isSuper = requesterAdmin.role === 'super_admin' || requesterAdmin.email === process.env.SUPER_ADMIN_EMAIL;
+    if (!isSuper) {
+      return res.status(403).json({
+        success: false,
+        message: "Access denied. Only Super Admin can unblock/activate admins."
+      });
+    }
+
+    if (requesterAdmin._id.toString() === adminId.toString()) {
+      return res.status(400).json({
+        success: false,
+        message: "Super Admin cannot perform this action on their own account."
+      });
+    }
 
     const admin = await Admin.findByIdAndUpdate(
       adminId,
