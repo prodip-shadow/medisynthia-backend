@@ -343,9 +343,20 @@ export const getOrderById = async (req, res) => {
     const { orderId, id } = req.params;
     const searchId = orderId || id;
 
-    const order = await Order.findOne({ orderId: searchId })
-      .populate("items.productId", "productName productImgUrl productPrice")
-      .populate("userId", "name email phone").sort({ createdAt: -1 });
+    const isObjectId = mongoose.Types.ObjectId.isValid(searchId);
+    const query = isObjectId ? { $or: [{ orderId: searchId }, { _id: searchId }] } : { orderId: searchId };
+
+    const order = await Order.findOne(query)
+      .populate({
+        path: "items.productId",
+        select: "productName productImgUrl productPrice storeOwner",
+        populate: {
+          path: "storeOwner",
+          select: "storeName ownerName phone storeAddress sellerType",
+        },
+      })
+      .populate("userId", "username name email phone")
+      .sort({ createdAt: -1 });
 
     if (!order) {
       return res.status(404).json({
