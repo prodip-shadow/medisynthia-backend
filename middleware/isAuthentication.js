@@ -5,7 +5,6 @@ import { Admin } from '../models/adminModel.js';
 import { Retailer } from '../models/retailerModel.js';
 import { isTokenBlacklisted } from '../utils/tokenBlacklist.js';
 import { logoutUser } from '../controllers/userController.js';
-import { Retailer } from '../models/retailerModel.js';
 dotenv.config();
 export const userAuthentication = async (req, res, next) => {
   try {

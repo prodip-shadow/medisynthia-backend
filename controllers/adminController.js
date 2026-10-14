@@ -10,6 +10,7 @@ import { validatePasswordStrength } from '../utils/passwordUtils.js';
 import { sanitizeEmail, sanitizeUsername, sanitizePhone, isValidEmail, isValidUsername, isValidPhone } from '../utils/inputSanitization.js';
 import { blacklistToken } from '../utils/tokenBlacklist.js';
 import dotenv from 'dotenv'
+import mongoose from 'mongoose';
 dotenv.config();
 
 // Register Admin
@@ -369,7 +370,14 @@ export const adminOTPVerify = async (req, res) => {
       success: true,
       message: "OTP verified successfully. Admin logged in.",
       accessToken,
-      refreshToken
+      refreshToken,
+      admin: {
+        id: admin._id,
+        username: admin.username,
+        email: admin.email,
+        role: admin.role,
+        isVerified: admin.isVerified
+      }
     });
   } catch (error) {
     console.error("OTP verification error:", error);
@@ -806,8 +814,12 @@ export const getAdminById = async (req, res) => {
   try {
     const adminId = req.params.id;
 
-    const admin = await Admin.findById(adminId)
-      .select("-password -otp -otpExpired -token");
+    let admin;
+    if (mongoose.Types.ObjectId.isValid(adminId)) {
+      admin = await Admin.findById(adminId).select("-password -otp -otpExpired -token");
+    } else {
+      admin = await Admin.findOne({ email: adminId }).select("-password -otp -otpExpired -token");
+    }
 
     if (!admin) {
       return res.status(404).json({

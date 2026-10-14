@@ -1,12 +1,10 @@
 import { adminLoggedIn, adminOTPVerify, blockUser, blockAdmin, changePassword, forgetPassword, getAllAdmins, getAdminById, getAdminStats, getAllUser, logoutAdmin, registerAdmin, resendOtp, searchAdmin, searchUser, unblockUser, unblockAdmin, verification, verifyOtp, resendMailForVerification, refreshAdminToken, requestDeleteAdminOtp, deleteAdminWith2FA } from '../controllers/adminController.js';
-import { replyToComment, getCommentsByProductAdmin } from '../controllers/commentComtroller.js';
-
+import { toggleApproveComment,updateComment,deleteComment ,replyToComment, getCommentsByProductAdmin } from '../controllers/commentComtroller.js';
 import express from 'express'
 import { adminAuthentication } from '../middleware/isAuthentication.js';
 import { createRateLimiter, createEmailRateLimiter } from '../middleware/rateLimiter.js';
 import {deletePrescriptionsBeforeDate, getPrescriptionById, updatePrescriptionStatus} from '../controllers/prescriptionController.js'
 import { getAllPrescriptions, deletePrescription } from '../controllers/prescriptionController.js';
-import { getCommentsByProduct,updateComment,deleteComment } from '../controllers/commentComtroller.js';
 import {
   createCoupon,
   getAllCoupons,
@@ -58,8 +56,6 @@ router.patch('/unblock-admin/:adminId', adminAuthentication, unblockAdmin);
 router.get('/admin-stats', adminAuthentication, getAdminStats);
 router.post('/delete-request-otp', adminAuthentication, requestDeleteAdminOtp);
 router.post('/delete-confirm-2fa', adminAuthentication, deleteAdminWith2FA);
-import { replyToComment, getCommentsByProductAdmin, toggleApproveComment } from '../controllers/commentComtroller.js';
-import { getCommentsByProduct,updateComment,deleteComment } from '../controllers/commentComtroller.js';
 
 // ================= COMMENT MANAGEMENT ROUTES =================
 router.post("/comment/reply/:commentId", adminAuthentication, replyToComment);
