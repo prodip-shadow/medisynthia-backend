@@ -1,6 +1,6 @@
 import axios from 'axios';
 import { Order } from '../models/orderModel.js';
-import { broadcastLiveNotification } from '../socketHandlers/notificationSocket.js';
+import { broadcastLiveNotification } from '../socketHandlers/chatHandler.js';
 
 export const SUPPORTED_CARRIERS = [
   {

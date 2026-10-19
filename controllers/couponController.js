@@ -84,7 +84,8 @@ export const createCoupon = async (req, res) => {
       code,
       description,
       discountType,
-      discountValue,
+      discountValue: rawDiscountValue,
+      discountAmount,
       maxDiscountAmount,
       minOrderAmount,
       startDate,
@@ -94,7 +95,9 @@ export const createCoupon = async (req, res) => {
       isActive,
     } = req.body;
 
-    if (!code || !expiryDate || discountValue === undefined) {
+    const discountValue = rawDiscountValue !== undefined ? rawDiscountValue : discountAmount;
+
+    if (!code || !expiryDate || discountValue === undefined || discountValue === null || discountValue === '') {
       return res.status(400).json({
         success: false,
         message: 'Code, discountValue, and expiryDate are required fields',
@@ -330,8 +333,9 @@ export const updateCoupon = async (req, res) => {
       updatedFields.discountType = data.discountType;
     }
 
-    if (data.discountValue !== undefined) {
-      const val = Number(data.discountValue);
+    const discountVal = data.discountValue !== undefined ? data.discountValue : data.discountAmount;
+    if (discountVal !== undefined && discountVal !== null && discountVal !== '') {
+      const val = Number(discountVal);
       if (isNaN(val) || val < 0) {
         return res.status(400).json({
           success: false,

@@ -94,16 +94,13 @@ export const addStoreOwnerProduct = async (req, res) => {
       });
     }
 
-    const file = req.file;
-    const data = req.body;
-    let imageUrl = data.productImgUrl || "";
+    const file = req.file || (req.files && req.files[0]);
+    const data = req.body || {};
+    let imageUrl = typeof data.productImgUrl === "string" ? data.productImgUrl : "";
     if (file) {
       imageUrl = `/uploads/products/${file.filename}`;
     } else if (!imageUrl) {
-      return res.status(400).json({
-        success: false,
-        message: "Product image is required",
-      });
+      imageUrl = "/uploads/products/default-medicine.png";
     }
 
     if (!data.productName) {

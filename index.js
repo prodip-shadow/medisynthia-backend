@@ -1,3 +1,8 @@
+import dns from "node:dns";
+try {
+  dns.setDefaultResultOrder("ipv4first");
+} catch (e) {}
+
 import express from "express";
 import dotenv from "dotenv";
 import { createServer } from "http";
@@ -90,8 +95,11 @@ app.use('/api/chat', chatRoute);
 app.use('/coupon', couponRoute);
 app.use('/notification', notificationRoute);
 app.use('/retailer', retailerRoute);
+app.use('/api/retailer', retailerRoute);
 app.use('/medicine-application', medicineApplicationRoute);
+app.use('/api/medicine-application', medicineApplicationRoute);
 app.use('/store-owner-product', storeOwnerProductRoute);
+app.use('/api/store-owner-product', storeOwnerProductRoute);
 app.use('/recommendation', recommendationRoute);
 app.use('/loyalty', userLoyaltyRoute);
 app.use('/user-loyalty', userLoyaltyRoute);

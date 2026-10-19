@@ -72,12 +72,26 @@ const fulfillmentSchema = new mongoose.Schema({
   supplyingStore: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Retailer',
-    required: true
+    default: null
+  },
+  supplyingStoreName: {
+    type: String,
+    default: '',
+    trim: true
   },
   suppliedBy: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User',
-    required: true
+    default: null
+  },
+  suppliedByAdmin: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Admin',
+    default: null
+  },
+  isPlatformFulfillment: {
+    type: Boolean,
+    default: false
   },
   items: [suppliedItemSchema],
   totalAmount: {
