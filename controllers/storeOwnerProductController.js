@@ -95,15 +95,16 @@ export const addStoreOwnerProduct = async (req, res) => {
     }
 
     const file = req.file;
-    if (!file) {
+    const data = req.body;
+    let imageUrl = data.productImgUrl || "";
+    if (file) {
+      imageUrl = `/uploads/products/${file.filename}`;
+    } else if (!imageUrl) {
       return res.status(400).json({
         success: false,
         message: "Product image is required",
       });
     }
-
-    const imageUrl = `/uploads/products/${file.filename}`;
-    const data = req.body;
 
     if (!data.productName) {
       return res.status(400).json({
@@ -186,6 +187,9 @@ export const addStoreOwnerProduct = async (req, res) => {
       slug: finalSlug,
       metaTitle: data.metaTitle?.trim() || undefined,
       metaDescription: data.metaDescription?.trim() || undefined,
+
+      createdBy: req.user?._id || undefined,
+      updatedBy: req.user?._id || undefined,
     });
 
     const priceInfo = computeEffectivePrice(newProduct);
@@ -279,6 +283,8 @@ export const updateStoreOwnerProduct = async (req, res) => {
     if (data.isAvailable !== undefined) {
       updatedFields.isAvailable = data.isAvailable === "true" || data.isAvailable === true;
     }
+
+    updatedFields.updatedBy = req.user?._id || undefined;
 
     if (req.file) {
       if (product.productImgUrl) {

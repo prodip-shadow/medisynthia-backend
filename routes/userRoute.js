@@ -47,6 +47,7 @@ router.post('/forget', forgetPassword);
 router.post('/verifyotp/:email', verifyOtp);
 router.post('/changepass/:email', changePassword);
 router.put('/deleveryaddress', userAuthentication, updateDeliveryAddress);
+router.put('/deliveryaddress', userAuthentication, updateDeliveryAddress);
 router.put('/updatebasicaddress', userAuthentication, updateUserBasicInfo);
 router.put('/profile', userAuthentication, uploadProfileImage.single('file'), updateUserProfile);
 router.get('/profile', userAuthentication, getUserProfile);

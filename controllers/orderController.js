@@ -1,11 +1,14 @@
+import mongoose from 'mongoose';
 import { Cart } from '../models/cartModel.js';
 import { Order } from '../models/orderModel.js';
 import { User } from '../models/userModel.js';
 import { Products } from '../models/productModel.js';
 import { Coupon } from '../models/couponModel.js';
 import { calculateCouponDiscount } from './couponController.js';
+import { calculateBuyingHistoryDiscount } from '../utils/buyingHistoryDiscountHelper.js';
 import { broadcastLiveNotification } from '../socketHandlers/chatHandler.js';
 import { generateInvoiceHtml } from '../utils/invoiceHelper.js';
+import { dispatchToDeliveryApp, handleDeliveryWebhook, SUPPORTED_CARRIERS } from '../utils/deliveryAppHelper.js';
 
 // Create new order
 export const createOrder = async (req, res) => {
@@ -193,9 +196,20 @@ export const createOrder = async (req, res) => {
       }
     }
 
+    // Calculate buying history loyalty discount (#19)
+    let loyaltyDiscount = 0;
+    try {
+      const loyaltyInfo = await calculateBuyingHistoryDiscount(userId, subtotal);
+      if (loyaltyInfo && loyaltyInfo.discountAmount > 0) {
+        loyaltyDiscount = loyaltyInfo.discountAmount;
+      }
+    } catch (loyaltyErr) {
+      console.warn("Could not calculate loyalty discount:", loyaltyErr.message);
+    }
+
     // Add delivery charge
     const deliveryCharge = 120;
-    const discountedSubtotal = Math.max(0, +(subtotal - couponDiscount).toFixed(2));
+    const discountedSubtotal = Math.max(0, +(subtotal - couponDiscount - loyaltyDiscount).toFixed(2));
     const finalTotalAmount = +(discountedSubtotal + deliveryCharge).toFixed(2);
 
     // Normalize address object (handle both zipCode and postalCode)
@@ -233,6 +247,7 @@ export const createOrder = async (req, res) => {
       subtotal,
       coupon: appliedCouponData,
       couponDiscount,
+      loyaltyDiscount,
       deliveryCharge,
       totalAmount: finalTotalAmount,
       shippingAddress: normalizedAddress,
@@ -514,6 +529,63 @@ export const confirmOrderDelivery = async (req, res) => {
     });
   }
 };
+
+// Delivery partner/rider endpoint to confirm delivery with OTP (#9, #23)
+export const confirmDeliveryByRider = async (req, res) => {
+  try {
+    const { orderId, otp, carrier, trackingNumber } = req.body;
+    if (!orderId || !otp) {
+      return res.status(400).json({ success: false, message: "Order ID and Delivery OTP are required" });
+    }
+
+    const order = await Order.findOne({ orderId });
+    if (!order) {
+      return res.status(404).json({ success: false, message: "Order not found" });
+    }
+
+    if (order.orderStatus === 'Delivered') {
+      return res.status(400).json({ success: false, message: "Order is already marked as Delivered" });
+    }
+
+    if (order.deliveryOtp !== otp.toString().trim()) {
+      return res.status(400).json({ success: false, message: "Invalid Delivery OTP code! Confirmation failed." });
+    }
+
+    order.orderStatus = 'Delivered';
+    order.paymentStatus = 'completed';
+    order.deliveryDate = new Date();
+    if (carrier) order.carrier = carrier;
+    if (trackingNumber) order.trackingNumber = trackingNumber;
+    await order.save();
+
+    try {
+      await broadcastLiveNotification({
+        recipientId: order.userId,
+        recipientRole: "user",
+        title: "Order Delivered!",
+        message: `Your order #${order.orderId} has been successfully delivered and confirmed with OTP.`,
+        type: "order_status",
+        link: `/order/${order.orderId}`,
+        metadata: { orderId: order.orderId, orderStatus: "Delivered" }
+      });
+    } catch (notifErr) {
+      console.error("Live notification error on rider delivery confirmation:", notifErr);
+    }
+
+    res.status(200).json({
+      success: true,
+      message: "Delivery confirmed successfully via OTP by delivery partner",
+      order
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: "Error confirming delivery by rider",
+      error: error.message
+    });
+  }
+};
+
 // Cancel order
 export const cancelOrder = async (req, res) => {
   try {
@@ -1042,18 +1114,22 @@ export const updateOrderByUser = async (req, res) => {
 
 export const updateOrderByAdmin = async (req, res) => {
   try {
-    const { orderId, userId } = req.body; // now both come from body
+    const { orderId, userId } = req.body;
     const updates = req.body;
 
-    if (!orderId || !userId) {
+    if (!orderId) {
       return res.status(400).json({
         success: false,
-        message: "orderId and userId are required in the body"
+        message: "orderId is required in the body"
       });
     }
 
-    // Find order belonging to the user
-    const order = await Order.findOne({ orderId, userId }).populate("items.productId");
+    // Find order (support registered user orders and guest orders)
+    const query = { orderId };
+    if (userId) {
+      query.userId = userId;
+    }
+    const order = await Order.findOne(query).populate("items.productId");
 
     if (!order) {
       return res.status(404).json({
@@ -1411,6 +1487,179 @@ export const getOrderInvoice = async (req, res) => {
     return res.status(500).json({
       success: false,
       message: "Failed to generate invoice",
+      error: error.message,
+    });
+  }
+};
+
+/* ==========================================================================
+   DELIVERY APP & COURIER PARTNER INTEGRATION CONTROLLERS (Criteria 9 & 23)
+   ========================================================================== */
+
+/**
+ * Admin: Dispatch Order through Delivery App / Courier (#9)
+ */
+export const dispatchOrderToDeliveryApp = async (req, res) => {
+  try {
+    const { orderId } = req.params;
+    const { carrier, parcelWeight, customNotes, deliveryType } = req.body;
+
+    const order = await Order.findOne({ orderId })
+      .populate("userId", "username email phone");
+
+    if (!order) {
+      return res.status(404).json({
+        success: false,
+        message: "Order not found",
+      });
+    }
+
+    if (order.orderStatus === 'Cancelled') {
+      return res.status(400).json({
+        success: false,
+        message: "Cannot dispatch a cancelled order to delivery app",
+      });
+    }
+
+    // Call delivery app service to pass delivery data
+    const dispatchResult = await dispatchToDeliveryApp(order, {
+      carrier,
+      weight: parcelWeight,
+      customNotes,
+      deliveryType,
+    });
+
+    // Update order with delivery partner data
+    order.carrier = dispatchResult.carrier;
+    order.trackingNumber = dispatchResult.trackingCode;
+    order.orderStatus = 'Shipped';
+    order.deliveryPartner = {
+      partnerName: dispatchResult.carrier,
+      consignmentId: dispatchResult.consignmentId,
+      trackingCode: dispatchResult.trackingCode,
+      trackingUrl: dispatchResult.trackingUrl,
+      deliveryStatus: 'dispatched',
+      dispatchedAt: dispatchResult.dispatchedAt,
+      estimatedDeliveryDate: dispatchResult.estimatedDeliveryDate,
+      deliveryPayload: dispatchResult.deliveryPayload,
+      deliveryAppResponse: dispatchResult.deliveryAppResponse,
+      courierNotes: customNotes || '',
+      weight: parcelWeight || 0.5,
+    };
+    if (dispatchResult.estimatedDeliveryDate) {
+      order.deliveryDate = dispatchResult.estimatedDeliveryDate;
+    }
+
+    await order.save();
+
+    // Broadcast live notification to customer
+    try {
+      if (order.userId?._id || order.userId) {
+        await broadcastLiveNotification({
+          recipientId: order.userId?._id || order.userId,
+          recipientRole: "user",
+          title: "Order Dispatched for Delivery! 🚚",
+          message: `Your order #${order.orderId} has been handed over to ${dispatchResult.carrier}. Tracking Code: ${dispatchResult.trackingCode}`,
+          type: "order_status",
+          link: `/order/${order.orderId}`,
+          metadata: {
+            orderId: order.orderId,
+            trackingNumber: dispatchResult.trackingCode,
+            carrier: dispatchResult.carrier,
+            orderStatus: "Shipped",
+          },
+        });
+      }
+    } catch (notifErr) {
+      console.warn("Delivery notification notice:", notifErr.message);
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: `Order #${order.orderId} delivery data passed to ${dispatchResult.carrier} successfully`,
+      dispatchResult,
+      order,
+    });
+  } catch (error) {
+    console.error("Error dispatching to delivery app:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to dispatch order to delivery app",
+      error: error.message,
+    });
+  }
+};
+
+/**
+ * Get list of available delivery apps / carriers (#9)
+ */
+export const getDeliveryCarriers = async (req, res) => {
+  return res.status(200).json({
+    success: true,
+    carriers: SUPPORTED_CARRIERS,
+  });
+};
+
+/**
+ * Public / Courier Webhook for automated status updates (#9)
+ */
+export const handleDeliveryAppWebhook = async (req, res) => {
+  try {
+    const result = await handleDeliveryWebhook(req.body);
+    return res.status(200).json(result);
+  } catch (error) {
+    console.error("Delivery webhook error:", error);
+    return res.status(400).json({
+      success: false,
+      message: error.message,
+    });
+  }
+};
+
+/**
+ * Query real-time parcel delivery tracking details (#9)
+ */
+export const getParcelTracking = async (req, res) => {
+  try {
+    const { trackingCode } = req.params;
+    const order = await Order.findOne({
+      $or: [
+        { trackingNumber: trackingCode },
+        { 'deliveryPartner.trackingCode': trackingCode },
+        { 'deliveryPartner.consignmentId': trackingCode },
+        { orderId: trackingCode },
+      ],
+    })
+      .select('orderId orderStatus carrier trackingNumber deliveryPartner deliveryDate deliveryOtp shippingAddress createdAt')
+      .populate('userId', 'username phone');
+
+    if (!order) {
+      return res.status(404).json({
+        success: false,
+        message: 'No delivery consignment found for this tracking code',
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      consignment: {
+        orderId: order.orderId,
+        orderStatus: order.orderStatus,
+        carrier: order.carrier || order.deliveryPartner?.partnerName || 'MediSynthia Rider Express',
+        trackingCode: order.trackingNumber || order.deliveryPartner?.trackingCode,
+        consignmentId: order.deliveryPartner?.consignmentId,
+        trackingUrl: order.deliveryPartner?.trackingUrl,
+        deliveryStatus: order.deliveryPartner?.deliveryStatus || 'dispatched',
+        dispatchedAt: order.deliveryPartner?.dispatchedAt || order.createdAt,
+        estimatedDeliveryDate: order.deliveryDate || order.deliveryPartner?.estimatedDeliveryDate,
+        deliveryAddress: order.shippingAddress,
+        deliveryOtpRequired: true,
+      },
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to retrieve tracking details',
       error: error.message,
     });
   }

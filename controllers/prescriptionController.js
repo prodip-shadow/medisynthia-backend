@@ -249,7 +249,6 @@ export const updatePrescriptionStatus = async (req, res) => {
 // Delete prescriptions on or before a specific date
 export const deletePrescriptionsBeforeDate = async (req, res) => {
   try {
-    const adminId = req.user._id; // authenticated admin
     const { date } = req.body; // e.g., "2025-09-01"
 
     if (!date) return res.status(400).json({ success: false, message: "Date is required." });
@@ -257,17 +256,27 @@ export const deletePrescriptionsBeforeDate = async (req, res) => {
     const targetDate = new Date(date);
     targetDate.setHours(23, 59, 59, 999); // include entire day
 
-    // Find prescriptions uploaded by admin on or before the date
+    // Find prescriptions issued on or before the date
     const prescriptions = await Prescription.find({
-      uploadedBy: adminId, // assuming your prescription model has `uploadedBy` field
-      createdAt: { $lte: targetDate },
+      $or: [
+        { dateIssued: { $lte: targetDate } },
+        { createdAt: { $lte: targetDate } }
+      ]
     });
 
     // Delete files if exist
     prescriptions.forEach(prescription => {
-      if (prescription.fileUrl) {
-        const filePath = path.resolve(`uploads/${prescription.fileUrl}`);
-        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      const url = prescription.prescriptionUrl || prescription.fileUrl;
+      if (url) {
+        const fileName = path.basename(url);
+        const filePath = path.join(PRESCRIPTION_DIR, fileName);
+        if (fs.existsSync(filePath)) {
+          try {
+            fs.unlinkSync(filePath);
+          } catch (fileErr) {
+            console.warn(`Could not delete file: ${filePath}`, fileErr.message);
+          }
+        }
       }
     });
 

@@ -201,6 +201,10 @@ router.get('/messages/:userId', adminAuthentication, async (req, res) => {
       { $set: { read: true, readAt: new Date() } }
     );
 
+    return res.status(200).json({
+      success: true,
+      messages
+    });
   } catch (error) {
     console.error('Error fetching messages:', error);
     res.status(500).json({

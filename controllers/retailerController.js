@@ -187,9 +187,14 @@ export const verifySellerAdmin = async (req, res) => {
     retailer.verifiedAt = new Date();
     await retailer.save();
 
+    // Sync unified role to User model
+    if (retailer.userId) {
+      await User.findByIdAndUpdate(retailer.userId, { role: 'retailer' });
+    }
+
     return res.status(200).json({
       success: true,
-      message: `${retailer.sellerType === 'store_owner' ? 'Store Owner' : 'Retailer'} approved and verified successfully`,
+      message: 'Retailer approved and verified successfully',
       retailer,
     });
   } catch (error) {
@@ -220,6 +225,10 @@ export const rejectSellerAdmin = async (req, res) => {
     retailer.verifiedBy = adminId || null;
     retailer.verifiedAt = new Date();
     await retailer.save();
+
+    if (retailer.userId) {
+      await User.findByIdAndUpdate(retailer.userId, { role: 'user' });
+    }
 
     return res.status(200).json({
       success: true,

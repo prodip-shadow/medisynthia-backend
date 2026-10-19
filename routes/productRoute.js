@@ -20,6 +20,7 @@ import { adminAuthentication } from '../middleware/isAuthentication.js';
 const router = express.Router();
 
 router.get('/getproduct', getProduct);
+router.get('/getall', getProduct);
 router.get('/getproduct-admin',adminAuthentication,getProduct);
 router.get('/search', searchProducts);
 router.get('/slug/:slug', getProductBySlug);

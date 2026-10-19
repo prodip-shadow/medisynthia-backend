@@ -6,15 +6,15 @@ import {
   markAllNotificationsAsRead,
   deleteNotification,
 } from "../controllers/notificationController.js";
-import { userAuthentication } from "../middleware/isAuthentication.js";
+import { userOrAdminAuthentication } from "../middleware/isAuthentication.js";
 
 const router = express.Router();
 
 // Protected routes (User / Admin authentication)
-router.get("/", userAuthentication, getUserNotifications);
-router.get("/unread-count", userAuthentication, getUnreadNotificationCount);
-router.patch("/read-all", userAuthentication, markAllNotificationsAsRead);
-router.patch("/:id/read", userAuthentication, markNotificationAsRead);
-router.delete("/:id", userAuthentication, deleteNotification);
+router.get("/", userOrAdminAuthentication, getUserNotifications);
+router.get("/unread-count", userOrAdminAuthentication, getUnreadNotificationCount);
+router.patch("/read-all", userOrAdminAuthentication, markAllNotificationsAsRead);
+router.patch("/:id/read", userOrAdminAuthentication, markNotificationAsRead);
+router.delete("/:id", userOrAdminAuthentication, deleteNotification);
 
 export default router;

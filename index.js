@@ -94,6 +94,8 @@ app.use('/medicine-application', medicineApplicationRoute);
 app.use('/store-owner-product', storeOwnerProductRoute);
 app.use('/recommendation', recommendationRoute);
 app.use('/loyalty', userLoyaltyRoute);
+app.use('/user-loyalty', userLoyaltyRoute);
+app.use('/requisition', requisitionRoute);
 app.use('/api/requisition', requisitionRoute);
 app.use('/', contactRoute);
 

@@ -15,7 +15,12 @@ import {
     updateOrderItems,
     updateShippingAddress,
     deleteOrder,
-    confirmOrderDelivery
+    confirmOrderDelivery,
+    confirmDeliveryByRider,
+    dispatchOrderToDeliveryApp,
+    getDeliveryCarriers,
+    handleDeliveryAppWebhook,
+    getParcelTracking,
 } from "../controllers/orderController.js";
 
 import { userAuthentication,adminAuthentication } from "../middleware/isAuthentication.js";
@@ -23,14 +28,23 @@ import express from 'express';
 
 const router = express.Router();
 
+// Delivery App & Courier Integration Routes (#9, #23)
+router.get('/delivery/carriers', getDeliveryCarriers);
+router.post('/delivery/confirm', confirmDeliveryByRider);
+router.post('/delivery/webhook', handleDeliveryAppWebhook);
+router.get('/delivery/track/:trackingCode', getParcelTracking);
+router.post('/admin/orders/:orderId/dispatch-delivery', adminAuthentication, dispatchOrderToDeliveryApp);
+
 // Guest Order Route (No Auth required)
 router.post('/guest/create', createGuestOrder);
+router.get('/track/:orderId', getOrderById);
 
 // Invoice Routes (Public/User & Admin)
 router.get('/orders/:orderId/invoice', getOrderInvoice);
 router.get('/admin/orders/:orderId/invoice', adminAuthentication, getOrderInvoice);
 
 // Order routes
+router.get('/user', userAuthentication, getUserOrders);
 router.route('/orders')
     .get(userAuthentication, getUserOrders)
     .post(userAuthentication, createOrder);

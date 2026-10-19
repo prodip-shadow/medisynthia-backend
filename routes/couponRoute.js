@@ -8,7 +8,7 @@ import {
   toggleCouponStatus,
   validateAndApplyCoupon,
 } from '../controllers/couponController.js';
-import { adminAuthentication, userAuthentication } from '../middleware/isAuthentication.js';
+import { adminAuthentication, userAuthentication, optionalUserAuthentication } from '../middleware/isAuthentication.js';
 
 const router = express.Router();
 
@@ -20,8 +20,8 @@ router.put('/admin/:id', adminAuthentication, updateCoupon);
 router.delete('/admin/:id', adminAuthentication, deleteCoupon);
 router.patch('/admin/:id/status', adminAuthentication, toggleCouponStatus);
 
-/* ================= USER ROUTES ================= */
-router.post('/validate', userAuthentication, validateAndApplyCoupon);
-router.post('/apply', userAuthentication, validateAndApplyCoupon);
+/* ================= USER & GUEST ROUTES ================= */
+router.post('/validate', optionalUserAuthentication, validateAndApplyCoupon);
+router.post('/apply', optionalUserAuthentication, validateAndApplyCoupon);
 
 export default router;

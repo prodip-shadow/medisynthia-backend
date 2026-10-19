@@ -1,5 +1,8 @@
 import { Products } from "../models/productModel.js";
 import { Category } from "../models/categoryModels.js";
+import { SubCategory } from "../models/subCategoryModel.js";
+import { User } from "../models/userModel.js";
+import { Retailer } from "../models/retailerModel.js";
 import mongoose from "mongoose";
 import fs from "fs";
 import path from 'path';
@@ -8,6 +11,49 @@ import { slugify, buildProductSeo } from "../utils/seoHelper.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+// Helper to fallback-populate creator/editor info if created by store owner/user (#16)
+export const populateCreators = async (products) => {
+  if (!products) return;
+  const list = Array.isArray(products) ? products : [products];
+  if (list.length === 0) return;
+
+  const missingUserIds = new Set();
+  for (const p of list) {
+    const rawC = p._doc?.createdBy ?? p.createdBy;
+    if (rawC && (!p.createdBy || !p.createdBy.username)) {
+      const idStr = rawC._id ? rawC._id.toString() : rawC.toString();
+      if (mongoose.Types.ObjectId.isValid(idStr)) missingUserIds.add(idStr);
+    }
+    const rawU = p._doc?.updatedBy ?? p.updatedBy;
+    if (rawU && (!p.updatedBy || !p.updatedBy.username)) {
+      const idStr = rawU._id ? rawU._id.toString() : rawU.toString();
+      if (mongoose.Types.ObjectId.isValid(idStr)) missingUserIds.add(idStr);
+    }
+  }
+
+  let userMap = new Map();
+  if (missingUserIds.size > 0) {
+    const users = await User.find({ _id: { $in: Array.from(missingUserIds) } }).select("username email phone");
+    users.forEach((u) => {
+      userMap.set(u._id.toString(), { _id: u._id, username: u.username, email: u.email, phone: u.phone });
+    });
+  }
+
+  for (const p of list) {
+    const cId = (p._doc?.createdBy ?? p.createdBy)?._id?.toString() || (p._doc?.createdBy ?? p.createdBy)?.toString();
+    if ((!p.createdBy || !p.createdBy.username) && cId && userMap.has(cId)) {
+      p.createdBy = userMap.get(cId);
+    } else if ((!p.createdBy || !p.createdBy.username) && p.storeOwner?.shopName) {
+      p.createdBy = { username: `${p.storeOwner.shopName} (Retailer)` };
+    }
+
+    const uId = (p._doc?.updatedBy ?? p.updatedBy)?._id?.toString() || (p._doc?.updatedBy ?? p.updatedBy)?.toString();
+    if ((!p.updatedBy || !p.updatedBy.username) && uId && userMap.has(uId)) {
+      p.updatedBy = userMap.get(uId);
+    }
+  }
+};
 
 // Helper to compute effective price considering Call for Price and hierarchy discounts
 export const computeEffectivePrice = (p) => {
@@ -58,11 +104,49 @@ export const getProduct = async (req, res) => {
 
     // Build filter object
     const filter = {};
-    if (category) filter.category = category;
-    if (subCategory) filter.subCategory = subCategory;
+    if (category) {
+      if (mongoose.Types.ObjectId.isValid(category)) {
+        filter.category = category;
+      } else {
+        const catDoc = await Category.findOne({
+          $or: [
+            { name: new RegExp(`^${category.replace(/[-_]/g, ' ')}$`, 'i') },
+            { slug: category },
+            { name: new RegExp(`^${category}$`, 'i') }
+          ]
+        });
+        if (catDoc) {
+          filter.category = catDoc._id;
+        } else {
+          filter.category = new mongoose.Types.ObjectId();
+        }
+      }
+    }
+    if (subCategory) {
+      if (mongoose.Types.ObjectId.isValid(subCategory)) {
+        filter.subCategory = subCategory;
+      } else {
+        const subCatDoc = await SubCategory.findOne({
+          $or: [
+            { name: new RegExp(`^${subCategory.replace(/[-_]/g, ' ')}$`, 'i') },
+            { slug: subCategory },
+            { name: new RegExp(`^${subCategory}$`, 'i') }
+          ]
+        });
+        if (subCatDoc) {
+          filter.subCategory = subCatDoc._id;
+        } else {
+          filter.subCategory = new mongoose.Types.ObjectId();
+        }
+      }
+    }
     if (productGeneric) filter.productGeneric = productGeneric;
     if (search) {
-      filter.productName = { $regex: `\\b${search}`, $options: 'i' };
+      filter.$or = [
+        { productName: { $regex: search, $options: 'i' } },
+        { productGeneric: { $regex: search, $options: 'i' } },
+        { description: { $regex: search, $options: 'i' } }
+      ];
     }
     if (isAvailable !== undefined && isAvailable !== null && isAvailable !== '') {
       filter.isAvailable = isAvailable === 'true';
@@ -82,8 +166,11 @@ export const getProduct = async (req, res) => {
       .populate('productGeneric')
       .populate('createdBy', 'username')
       .populate('updatedBy', 'username')
+      .populate('storeOwner', 'shopName ownerName')
       .sort({ createdAt: -1 });
     const total = await Products.countDocuments(filter);
+
+    await populateCreators(products);
 
     if (!products || products.length === 0) {
       return res.status(200).json({
@@ -148,7 +235,8 @@ export const getProductById = async (req, res) => {
       .populate("supplier")
       .populate("productGeneric")
       .populate("createdBy", "username email phone")
-      .populate("updatedBy", "username email phone");
+      .populate("updatedBy", "username email phone")
+      .populate("storeOwner", "shopName ownerName phone");
 
     if (!product) {
       return res.status(404).json({
@@ -156,6 +244,8 @@ export const getProductById = async (req, res) => {
         message: "Product not found"
       });
     }
+
+    await populateCreators(product);
 
     // Auto-populate slug for existing products if not present
     if (product && !product.slug && product.productName) {

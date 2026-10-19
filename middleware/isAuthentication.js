@@ -129,6 +129,80 @@ export const adminAuthentication = async (req, res, next) => {
     }
 
     req.admin = admin._id;
+    req.user = admin;
+    next();
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      success: false,
+      message: "Internal Server Error",
+    });
+  }
+};
+
+export const userOrAdminAuthentication = async (req, res, next) => {
+  try {
+    const authHeader = req.headers.authorization;
+
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({
+        success: false,
+        message: "Access token is missing or invalid",
+      });
+    }
+
+    const token = authHeader.split(" ")[1];
+
+    const blacklisted = await isTokenBlacklisted(token);
+    if (blacklisted) {
+      return res.status(401).json({
+        success: false,
+        message: "Access token has been revoked. Please login again.",
+      });
+    }
+
+    let decoded;
+    try {
+      decoded = jwt.verify(token, process.env.SECRET_KEY);
+    } catch (error) {
+      if (error.name === "TokenExpiredError") {
+        return res.status(401).json({
+          success: false,
+          message: "Access token has expired, use refreshToken to generate again",
+        });
+      }
+      return res.status(400).json({
+        success: false,
+        message: "Access token is invalid",
+      });
+    }
+
+    let account = await Admin.findById(decoded.id);
+    let role = account?.role || "admin";
+    if (!account) {
+      account = await User.findById(decoded.id);
+      role = "user";
+    }
+
+    if (!account) {
+      return res.status(404).json({
+        success: false,
+        message: "Account not found",
+      });
+    }
+
+    if (account.isBlocked) {
+      return res.status(403).json({
+        success: false,
+        message: "Your account is blocked!",
+      });
+    }
+
+    req.user = account;
+    req.user.role = role;
+    if (role === "admin" || role === "super_admin") {
+      req.admin = account._id;
+    }
     next();
   } catch (err) {
     console.error(err);
@@ -169,6 +243,41 @@ export const isVerifiedSeller = async (req, res, next) => {
       success: false,
       message: "Internal Server Error",
     });
+  }
+};
+
+export const optionalUserAuthentication = async (req, res, next) => {
+  try {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      req.user = null;
+      return next();
+    }
+    const token = authHeader.split(" ")[1];
+    if (!token || token === "null" || token === "undefined") {
+      req.user = null;
+      return next();
+    }
+    const blacklisted = await isTokenBlacklisted(token);
+    if (blacklisted) {
+      req.user = null;
+      return next();
+    }
+    try {
+      const decoded = jwt.verify(token, process.env.SECRET_KEY);
+      const user = await User.findById(decoded.id);
+      if (user && !user.isBlocked) {
+        req.user = user;
+      } else {
+        req.user = null;
+      }
+    } catch (e) {
+      req.user = null;
+    }
+    next();
+  } catch (err) {
+    req.user = null;
+    next();
   }
 };
 

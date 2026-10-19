@@ -1,11 +1,11 @@
-import mailVerification from '../email/mailVerification.js';
-import { User } from '../models/userModel.js';
-import bcrypt from 'bcryptjs';
-import jwt from 'jsonwebtoken';
-import { OAuth2Client } from 'google-auth-library';
-import { Session } from '../models/sessionModel.js';
-import { sendOtpMail } from '../email/sendOtpMail.js';
-import { validatePasswordStrength } from '../utils/passwordUtils.js';
+import mailVerification from "../email/mailVerification.js";
+import { User } from "../models/userModel.js";
+import bcrypt from "bcryptjs";
+import jwt from "jsonwebtoken";
+import { OAuth2Client } from "google-auth-library";
+import { Session } from "../models/sessionModel.js";
+import { sendOtpMail } from "../email/sendOtpMail.js";
+import { validatePasswordStrength } from "../utils/passwordUtils.js";
 import {
   sanitizeEmail,
   sanitizeUsername,
@@ -13,8 +13,10 @@ import {
   isValidEmail,
   isValidUsername,
   isValidPhone,
-} from '../utils/inputSanitization.js';
-import { blacklistToken } from '../utils/tokenBlacklist.js';
+} from "../utils/inputSanitization.js";
+import { blacklistToken } from "../utils/tokenBlacklist.js";
+import { Retailer } from "../models/retailerModel.js";
+import { PendingRegistration } from "../models/pendingRegistrationModel.js";
 
 export const registerUser = async (req, res) => {
   try {
@@ -24,7 +26,7 @@ export const registerUser = async (req, res) => {
     if (!username || !email || !password || !phone) {
       return res.status(400).json({
         success: false,
-        message: 'All fields are required!',
+        message: "All fields are required!",
       });
     }
 
@@ -32,14 +34,14 @@ export const registerUser = async (req, res) => {
     if (!isValidEmail(email)) {
       return res.status(400).json({
         success: false,
-        message: 'Invalid email format',
+        message: "Invalid email format",
       });
     }
 
     if (!isValidPhone(phone)) {
       return res.status(400).json({
         success: false,
-        message: 'Invalid phone number format',
+        message: "Invalid phone number format",
       });
     }
 
@@ -48,7 +50,7 @@ export const registerUser = async (req, res) => {
     if (!passwordValidation.isValid) {
       return res.status(400).json({
         success: false,
-        message: 'Password does not meet security requirements',
+        message: "Password does not meet security requirements",
         errors: passwordValidation.errors,
       });
     }
@@ -59,100 +61,66 @@ export const registerUser = async (req, res) => {
 
     const existingUser = await User.findOne({ email: sanitizedEmail });
 
-    if (existingUser && existingUser.isVerified) {
+    if (existingUser) {
       return res.status(400).json({
         success: false,
-        message: 'User already exists',
+        message: "An account with this email already exists. Please log in.",
       });
     }
 
     const hashedPassword = await bcrypt.hash(password, 10);
+    const registrationOtp = Math.floor(100000 + Math.random() * 900000).toString();
+    const registrationOtpExpired = new Date(Date.now() + 10 * 60 * 1000);
 
-    const registrationOtp = Math.floor(
-      100000 + Math.random() * 900000,
-    ).toString();
-    const registrationOtpExpired = new Date(Date.now() + 5 * 60 * 1000);
+    const isRetailer = Boolean(req.body.isRetailer || req.body.storeName || req.body.tradeLicenseNo);
+    const retailerData = isRetailer ? {
+      sellerType: req.body.sellerType === "store_owner" ? "store_owner" : "retailer",
+      storeName: req.body.storeName?.trim() || `${sanitizedUsername}'s Pharmacy`,
+      ownerName: req.body.ownerName?.trim() || sanitizedUsername,
+      phone: req.body.contactPhone?.trim() || req.body.phone?.trim() || sanitizedPhone,
+      tradeLicenseNo: req.body.tradeLicenseNo?.trim() || `TL-${Date.now().toString().slice(-6)}`,
+      drugLicenseNo: req.body.drugLicenseNo?.trim() || "",
+      nidNo: req.body.nidNo?.trim() || `NID-${Date.now().toString().slice(-10)}`,
+      storeAddress: req.body.storeAddress || {
+        street: address?.street || "",
+        city: address?.city || "Dhaka",
+        state: address?.state || "Dhaka",
+        postalCode: address?.postalCode || "1200",
+        country: "Bangladesh",
+      },
+    } : null;
 
-    let user = existingUser;
-
-    if (user && !user.isVerified) {
-      const isProfileComplete = Boolean(
-        deliveryAddress?.street &&
-          deliveryAddress?.city &&
-          deliveryAddress?.state &&
-          deliveryAddress?.postalCode &&
-          deliveryAddress?.country,
-      );
-
-      user.username = sanitizedUsername;
-      user.password = hashedPassword;
-      user.phone = sanitizedPhone;
-      user.isProfileComplete = isProfileComplete;
-      user.address = {
-        street: address?.street || '',
-        city: address?.city || '',
-        state: address?.state || '',
-        postalCode: address?.postalCode || '',
-        country: address?.country || 'Bangladesh',
-      };
-      user.deliveryAddress = {
-        street: deliveryAddress?.street || '',
-        city: deliveryAddress?.city || '',
-        state: deliveryAddress?.state || '',
-        postalCode: deliveryAddress?.postalCode || '',
-        country: deliveryAddress?.country || 'Bangladesh',
-      };
-      user.registrationOtp = registrationOtp;
-      user.registrationOtpExpired = registrationOtpExpired;
-      user.token = null;
-      await user.save();
-    } else {
-      const isProfileComplete = Boolean(
-        deliveryAddress?.street &&
-          deliveryAddress?.city &&
-          deliveryAddress?.state &&
-          deliveryAddress?.postalCode &&
-          deliveryAddress?.country,
-      );
-
-      user = await User.create({
-        username: sanitizedUsername,
+    // Save strictly to PendingRegistration. DO NOT save in User or Retailer collection yet!
+    await PendingRegistration.findOneAndUpdate(
+      { email: sanitizedEmail },
+      {
         email: sanitizedEmail,
-        password: hashedPassword,
+        username: sanitizedUsername,
         phone: sanitizedPhone,
-        registrationOtp,
-        registrationOtpExpired,
-        isProfileComplete,
-        address: {
-          street: address?.street || '',
-          city: address?.city || '',
-          state: address?.state || '',
-          postalCode: address?.postalCode || '',
-          country: address?.country || 'Bangladesh',
-        },
-        deliveryAddress: {
-          street: deliveryAddress?.street || '',
-          city: deliveryAddress?.city || '',
-          state: deliveryAddress?.state || '',
-          postalCode: deliveryAddress?.postalCode || '',
-          country: deliveryAddress?.country || 'Bangladesh',
-        },
-      });
-    }
+        password: hashedPassword,
+        address: address || {},
+        deliveryAddress: deliveryAddress || {},
+        otp: registrationOtp,
+        otpExpires: registrationOtpExpired,
+        isRetailer,
+        retailerData,
+      },
+      { upsert: true, new: true }
+    );
 
     await sendOtpMail(sanitizedEmail, registrationOtp, sanitizedUsername, {
-      subject: 'OTP for Email Verification',
-      title: 'Verify Your Email',
-      message:
-        'Use the one-time passcode (OTP) below to complete your registration.',
-      expiryMinutes: 5,
+      subject: "OTP for Email Verification",
+      title: "Verify Your Email",
+      message: "Use the one-time passcode (OTP) below to complete your registration.",
+      expiryMinutes: 10,
     });
 
     return res.status(201).json({
       success: true,
-      message: 'Registration successful. OTP has been sent to your email',
+      message: "OTP has been sent to your email. Please verify OTP to complete registration.",
       data: {
-        email: user.email,
+        email: sanitizedEmail,
+        isRetailer,
       },
     });
   } catch (error) {
@@ -170,57 +138,110 @@ export const verifyRegistrationOtp = async (req, res) => {
     if (!email || !otp) {
       return res.status(400).json({
         success: false,
-        message: 'Email and OTP are required',
+        message: "Email and OTP are required",
       });
     }
 
     const sanitizedEmail = sanitizeEmail(email);
-    const user = await User.findOne({ email: sanitizedEmail });
 
-    if (!user) {
+    // 1. Check PendingRegistration (Account is not saved until OTP matches)
+    const pending = await PendingRegistration.findOne({ email: sanitizedEmail });
+
+    if (pending) {
+      if (pending.otpExpires < new Date()) {
+        return res.status(400).json({
+          success: false,
+          message: "OTP has expired. Please request a new OTP",
+        });
+      }
+
+      if (pending.otp !== otp.trim()) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid OTP code",
+        });
+      }
+
+      // Check if user already exists
+      let existingUser = await User.findOne({ email: sanitizedEmail });
+      if (existingUser) {
+        await PendingRegistration.deleteOne({ _id: pending._id });
+        return res.status(400).json({
+          success: false,
+          message: "Account is already registered. Please log in.",
+        });
+      }
+
+      // ONLY NOW: Permanently save the User in MongoDB
+      const isProfileComplete = Boolean(pending.deliveryAddress?.street);
+      const user = await User.create({
+        username: pending.username,
+        email: pending.email,
+        password: pending.password,
+        phone: pending.phone,
+        isVerified: true,
+        role: pending.isRetailer ? "retailer" : "user",
+        isProfileComplete,
+        address: pending.address || {},
+        deliveryAddress: pending.deliveryAddress || {},
+      });
+
+      // ONLY NOW: If Retailer, permanently save the Retailer in MongoDB
+      if (pending.isRetailer && pending.retailerData) {
+        await Retailer.create({
+          userId: user._id,
+          sellerType: pending.retailerData.sellerType || "retailer",
+          storeName: pending.retailerData.storeName || `${user.username}'s Pharmacy`,
+          ownerName: pending.retailerData.ownerName || user.username,
+          phone: pending.retailerData.phone || user.phone,
+          tradeLicenseNo: pending.retailerData.tradeLicenseNo || `TL-${Date.now().toString().slice(-6)}`,
+          drugLicenseNo: pending.retailerData.drugLicenseNo || "",
+          nidNo: pending.retailerData.nidNo || `NID-${Date.now().toString().slice(-10)}`,
+          storeAddress: pending.retailerData.storeAddress || {},
+          verificationStatus: "pending",
+        });
+      }
+
+      // Remove from PendingRegistration
+      await PendingRegistration.deleteOne({ _id: pending._id });
+
+      return res.status(200).json({
+        success: true,
+        message: "Registration completed and verified successfully! You can now log in.",
+      });
+    }
+
+    // 2. Fallback for legacy unverified user
+    const legacyUser = await User.findOne({ email: sanitizedEmail });
+    if (!legacyUser) {
       return res.status(404).json({
         success: false,
-        message: 'User not found',
+        message: "The email is not registered yet. Please create an account!",
       });
     }
 
-    if (user.isVerified) {
+    if (legacyUser.isVerified) {
       return res.status(400).json({
         success: false,
-        message: 'User already verified',
+        message: "Account already verified and active. Please log in.",
       });
     }
 
-    if (!user.registrationOtp || !user.registrationOtpExpired) {
+    if (!legacyUser.registrationOtp || legacyUser.registrationOtp !== otp.trim()) {
       return res.status(400).json({
         success: false,
-        message: 'OTP not generated. Please register again',
+        message: "Invalid OTP code",
       });
     }
 
-    if (user.registrationOtpExpired < new Date()) {
-      return res.status(400).json({
-        success: false,
-        message: 'OTP has expired. Please request a new OTP',
-      });
-    }
-
-    if (user.registrationOtp !== otp) {
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid OTP',
-      });
-    }
-
-    user.isVerified = true;
-    user.registrationOtp = null;
-    user.registrationOtpExpired = null;
-    user.token = null;
-    await user.save();
+    legacyUser.isVerified = true;
+    legacyUser.registrationOtp = null;
+    legacyUser.registrationOtpExpired = null;
+    await legacyUser.save();
 
     return res.status(200).json({
       success: true,
-      message: 'Email verified successfully',
+      message: "Registration fulfilled and verified successfully! You can now log in.",
     });
   } catch (error) {
     return res.status(500).json({
@@ -237,45 +258,64 @@ export const resendRegistrationOtp = async (req, res) => {
     if (!email) {
       return res.status(400).json({
         success: false,
-        message: 'Email is required',
+        message: "Email is required",
       });
     }
 
     const sanitizedEmail = sanitizeEmail(email);
-    const user = await User.findOne({ email: sanitizedEmail });
 
+    // 1. Check PendingRegistration
+    const pending = await PendingRegistration.findOne({ email: sanitizedEmail });
+    if (pending) {
+      const newOtp = Math.floor(100000 + Math.random() * 900000).toString();
+      pending.otp = newOtp;
+      pending.otpExpires = new Date(Date.now() + 10 * 60 * 1000);
+      await pending.save();
+
+      await sendOtpMail(sanitizedEmail, newOtp, pending.username, {
+        subject: "New OTP for Email Verification",
+        title: "Verify Your Email",
+        message: "Use the one-time passcode (OTP) below to complete your registration.",
+        expiryMinutes: 10,
+      });
+
+      return res.status(200).json({
+        success: true,
+        message: "New OTP sent to your email successfully",
+      });
+    }
+
+    // Fallback for legacy user
+    const user = await User.findOne({ email: sanitizedEmail });
     if (!user) {
       return res.status(404).json({
         success: false,
-        message: 'User not found',
+        message: "The email is not registered yet. Please create an account!",
       });
     }
 
     if (user.isVerified) {
       return res.status(400).json({
         success: false,
-        message: 'User already verified',
+        message: "Account is already verified. Please log in.",
       });
     }
 
-    const registrationOtp = Math.floor(
-      100000 + Math.random() * 900000,
-    ).toString();
-    user.registrationOtp = registrationOtp;
-    user.registrationOtpExpired = new Date(Date.now() + 5 * 60 * 1000);
+    const newOtp = Math.floor(100000 + Math.random() * 900000).toString();
+    user.registrationOtp = newOtp;
+    user.registrationOtpExpired = new Date(Date.now() + 10 * 60 * 1000);
     await user.save();
 
-    await sendOtpMail(user.email, registrationOtp, user.username, {
-      subject: 'OTP for Email Verification',
-      title: 'Verify Your Email',
-      message:
-        'Use the one-time passcode (OTP) below to complete your registration.',
-      expiryMinutes: 5,
+    await sendOtpMail(user.email, newOtp, user.username, {
+      subject: "New OTP for Email Verification",
+      title: "Verify Your Email",
+      message: "Use the one-time passcode (OTP) below to complete your registration.",
+      expiryMinutes: 10,
     });
 
     return res.status(200).json({
       success: true,
-      message: 'OTP resent successfully',
+      message: "New OTP sent to your email successfully",
     });
   } catch (error) {
     return res.status(500).json({
@@ -288,41 +328,41 @@ export const resendRegistrationOtp = async (req, res) => {
 export const verification = async (req, res) => {
   try {
     const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
       return res.status(401).json({
         success: false,
-        message: 'Authorization token is missing or invalid',
+        message: "Authorization token is missing or invalid",
       });
     }
 
-    const token = authHeader.split(' ')[1];
+    const token = authHeader.split(" ")[1];
 
     let decoded;
     try {
       decoded = jwt.verify(token, process.env.SECRET_KEY);
     } catch (err) {
-      if (err.name === 'TokenExpiredError') {
+      if (err.name === "TokenExpiredError") {
         return res.status(400).json({
           success: false,
-          message: 'The registration token has expired',
+          message: "The registration token has expired",
         });
       }
       return res.status(400).json({
         success: false,
-        message: 'Token verification failed',
+        message: "Token verification failed",
       });
     }
     const user = await User.findById(decoded.id);
     if (!user) {
       return res.status(404).json({
         success: false,
-        message: 'User not found',
+        message: "User not found",
       });
     }
     if (user.isVerified) {
       return res.status(400).json({
         success: false,
-        message: 'User already verified',
+        message: "User already verified",
       });
     }
 
@@ -332,7 +372,7 @@ export const verification = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message: 'Email verified successfully',
+      message: "Email verified successfully",
     });
   } catch (error) {
     return res.status(500).json({
@@ -345,14 +385,14 @@ export const verification = async (req, res) => {
 export const resendVerification = async (req, res) => {
   try {
     const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
       return res.status(401).json({
         success: false,
-        message: 'Authorization token is missing',
+        message: "Authorization token is missing",
       });
     }
 
-    const token = authHeader.split(' ')[1];
+    const token = authHeader.split(" ")[1];
 
     let decoded;
     try {
@@ -360,25 +400,25 @@ export const resendVerification = async (req, res) => {
     } catch (err) {
       return res.status(400).json({
         success: false,
-        message: 'Token verification failed',
+        message: "Token verification failed",
       });
     }
     const user = await User.findById(decoded.id);
     if (!user) {
       return res.status(404).json({
         success: false,
-        message: 'User not found',
+        message: "User not found",
       });
     }
     if (user.isVerified === true) {
       return res.status(400).json({
         success: false,
-        message: 'User already verified',
+        message: "User already verified",
       });
     }
 
     const newToken = jwt.sign({ id: user._id }, process.env.SECRET_KEY, {
-      expiresIn: '10m',
+      expiresIn: "10m",
     });
 
     user.token = newToken;
@@ -391,7 +431,7 @@ export const resendVerification = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message: 'Verification email resent successfully',
+      message: "Verification email resent successfully",
     });
   } catch (error) {
     return res.status(500).json({
@@ -408,22 +448,30 @@ export const loginUser = async (req, res) => {
     if (!email || !password) {
       return res.status(400).json({
         success: false,
-        message: 'All fields are required!',
+        message: "All fields are required!",
       });
     }
 
-    const user = await User.findOne({ email });
+    const sanitizedEmail = sanitizeEmail(email);
+    const user = await User.findOne({ email: sanitizedEmail });
     if (!user) {
       return res.status(401).json({
         success: false,
-        message: 'User not found , Please create an account!',
+        message: "This email is not registered yet. Please create an account!",
       });
     }
+
+    const retailer = await Retailer.findOne({ userId: user._id });
 
     if (user.isVerified !== true) {
       return res.status(403).json({
         success: false,
-        message: 'Verify your account first',
+        isUnverified: true,
+        email: user.email,
+        isRetailer: Boolean(retailer),
+        retailerStatus: retailer?.verificationStatus || null,
+        message:
+          "Verify your account first. An OTP code was sent to your email during registration.",
       });
     }
 
@@ -431,7 +479,7 @@ export const loginUser = async (req, res) => {
       await logoutUser(req, res);
       return res.status(403).json({
         success: false,
-        message: 'Your account is blocked!',
+        message: "Your account is blocked!",
       });
     }
 
@@ -439,7 +487,7 @@ export const loginUser = async (req, res) => {
     if (!passwordCheck) {
       return res.status(401).json({
         success: false,
-        message: 'Incorrect password',
+        message: "Incorrect password",
       });
     }
 
@@ -454,21 +502,21 @@ export const loginUser = async (req, res) => {
 
     // generate access & refresh tokens
     const accessToken = jwt.sign({ id: user._id }, process.env.SECRET_KEY, {
-      expiresIn: '10m',
+      expiresIn: "10m",
     });
     const refreshToken = jwt.sign(
       { id: user._id },
       process.env.REFRESH_SECRET_KEY || process.env.SECRET_KEY,
-      { expiresIn: '120d' },
+      { expiresIn: "120d" },
     );
 
     const isProfileComplete = Boolean(
       user.deliveryAddress &&
-        user.deliveryAddress.street &&
-        user.deliveryAddress.city &&
-        user.deliveryAddress.state &&
-        user.deliveryAddress.postalCode &&
-        user.deliveryAddress.country,
+      user.deliveryAddress.street &&
+      user.deliveryAddress.city &&
+      user.deliveryAddress.state &&
+      user.deliveryAddress.postalCode &&
+      user.deliveryAddress.country,
     );
 
     user.isProfileComplete = isProfileComplete;
@@ -485,6 +533,9 @@ export const loginUser = async (req, res) => {
         email: user.email,
         username: user.username,
         phone: user.phone,
+        role: user.role || (retailer ? "retailer" : "user"),
+        isRetailer: Boolean(retailer),
+        retailerStatus: retailer?.verificationStatus || null,
         authMethod: user.authMethod,
         isProfileComplete: user.isProfileComplete,
         deliveryAddress: user.deliveryAddress,
@@ -494,7 +545,7 @@ export const loginUser = async (req, res) => {
     console.error(err);
     return res.status(500).json({
       success: false,
-      message: 'Internal Server Error',
+      message: "Internal Server Error",
     });
   }
 };
@@ -502,18 +553,18 @@ export const loginUser = async (req, res) => {
 export const logoutUser = async (req, res) => {
   try {
     const userId = req.user._id;
-    const token = req.headers.authorization?.split(' ')[1];
+    const token = req.headers.authorization?.split(" ")[1];
 
     // Blacklist the access token
     if (token) {
-      await blacklistToken(token, 'access', userId);
+      await blacklistToken(token, "access", userId);
     }
 
     await Session.deleteMany({ userId });
     await User.findByIdAndUpdate(userId, { isLoggedIn: false });
     res.status(200).json({
       success: true,
-      message: 'Logged out successfully',
+      message: "Logged out successfully",
     });
   } catch (err) {
     return res.status(500).json({
@@ -530,7 +581,7 @@ export const forgetPassword = async (req, res) => {
     if (!email) {
       return res.status(400).json({
         success: false,
-        message: 'Email is required',
+        message: "Email is required",
       });
     }
 
@@ -539,7 +590,7 @@ export const forgetPassword = async (req, res) => {
     if (!user) {
       return res.status(404).json({
         success: false,
-        message: 'User not found',
+        message: "User not found",
       });
     }
 
@@ -556,7 +607,7 @@ export const forgetPassword = async (req, res) => {
     // send response
     return res.status(200).json({
       success: true,
-      message: 'OTP sent successful, please check your email',
+      message: "OTP sent successful, please check your email",
     });
   } catch (error) {
     return res.status(500).json({
@@ -572,7 +623,7 @@ export const verifyOtp = async (req, res) => {
   if (!otp) {
     return res.status(400).json({
       success: false,
-      message: 'OTP is required',
+      message: "OTP is required",
     });
   }
 
@@ -581,26 +632,26 @@ export const verifyOtp = async (req, res) => {
     if (!user) {
       return res.status(404).json({
         success: false,
-        message: 'User not found',
+        message: "User not found",
       });
     }
     if (!user.otp || !user.otpExpired) {
       return res.status(400).json({
         success: false,
-        message: 'OTP not generated or already verified',
+        message: "OTP not generated or already verified",
       });
     }
     if (user.otpExpired < new Date()) {
       return res.status(400).json({
         success: false,
-        message: 'OTP has expired. Please request to resend OTP',
+        message: "OTP has expired. Please request to resend OTP",
       });
     }
 
     if (otp !== user.otp) {
       return res.status(400).json({
         success: false,
-        message: 'Invalid OTP',
+        message: "Invalid OTP",
       });
     }
 
@@ -610,7 +661,7 @@ export const verifyOtp = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message: 'OTP verified successfully ',
+      message: "OTP verified successfully ",
     });
   } catch (error) {
     return res.status(500).json({
@@ -624,10 +675,10 @@ export const changePassword = async (req, res) => {
   const emailParam = req.params.email;
 
   // Validate email parameter exists
-  if (!emailParam || emailParam.trim() === '') {
+  if (!emailParam || emailParam.trim() === "") {
     return res.status(400).json({
       success: false,
-      message: 'Email is required',
+      message: "Email is required",
     });
   }
 
@@ -635,7 +686,7 @@ export const changePassword = async (req, res) => {
   if (!isValidEmail(emailParam)) {
     return res.status(400).json({
       success: false,
-      message: 'Invalid email format',
+      message: "Invalid email format",
     });
   }
 
@@ -647,14 +698,14 @@ export const changePassword = async (req, res) => {
   if (!password || !confirmPassword) {
     return res.status(400).json({
       success: false,
-      message: 'All fields required',
+      message: "All fields required",
     });
   }
 
   if (password !== confirmPassword) {
     return res.status(400).json({
       success: false,
-      message: 'Password does not match',
+      message: "Password does not match",
     });
   }
 
@@ -663,7 +714,7 @@ export const changePassword = async (req, res) => {
   if (!passwordValidation.isValid) {
     return res.status(400).json({
       success: false,
-      message: 'Password does not meet security requirements',
+      message: "Password does not meet security requirements",
       errors: passwordValidation.errors,
     });
   }
@@ -673,7 +724,7 @@ export const changePassword = async (req, res) => {
     if (!user) {
       return res.status(404).json({
         success: false,
-        message: 'User not found',
+        message: "User not found",
       });
     }
     const hashPass = await bcrypt.hash(password, 10);
@@ -682,7 +733,7 @@ export const changePassword = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message: 'Password changed successfully',
+      message: "Password changed successfully",
     });
   } catch (error) {
     return res.status(500).json({
@@ -696,12 +747,14 @@ export const changePassword = async (req, res) => {
 export const updateDeliveryAddress = async (req, res) => {
   const userId = req.user._id;
   try {
-    const { street, city, state, postalCode, country } = req.body;
+    const { street, city, state } = req.body;
+    const postalCode = req.body.postalCode || req.body.zipCode;
+    const country = req.body.country || "Bangladesh";
 
-    if (!street || !city || !state || !postalCode || !country) {
+    if (!street || !city || !state) {
       return res.status(400).json({
         success: false,
-        message: 'All fields are required',
+        message: "Street, city, and state are required for delivery address",
       });
     }
 
@@ -709,33 +762,33 @@ export const updateDeliveryAddress = async (req, res) => {
     if (!user) {
       return res.status(404).json({
         success: false,
-        message: 'User not found',
+        message: "User not found",
       });
     }
 
     // Update only the fields provided
     user.deliveryAddress = {
-      street: street ?? user.deliveryAddress.street,
-      city: city ?? user.deliveryAddress.city,
-      state: state ?? user.deliveryAddress.state,
-      postalCode: postalCode ?? user.deliveryAddress.postalCode,
-      country: country ?? user.deliveryAddress.country,
+      street: street?.trim() || user.deliveryAddress?.street || "",
+      city: city?.trim() || user.deliveryAddress?.city || "",
+      state: state?.trim() || user.deliveryAddress?.state || "",
+      postalCode: (postalCode || user.deliveryAddress?.postalCode || "").toString().trim(),
+      country: country?.trim() || user.deliveryAddress?.country || "Bangladesh",
     };
 
     // Mark profile as complete if required delivery address fields are filled
     user.isProfileComplete = Boolean(
       user.deliveryAddress.street &&
-        user.deliveryAddress.city &&
-        user.deliveryAddress.state &&
-        user.deliveryAddress.postalCode &&
-        user.deliveryAddress.country,
+      user.deliveryAddress.city &&
+      user.deliveryAddress.state &&
+      user.deliveryAddress.postalCode &&
+      user.deliveryAddress.country,
     );
 
     await user.save();
 
     return res.status(200).json({
       success: true,
-      message: 'Delivery address updated successfully',
+      message: "Delivery address updated successfully",
       isProfileComplete: user.isProfileComplete,
       deliveryAddress: user.deliveryAddress,
     });
@@ -757,7 +810,7 @@ export const updateUserBasicInfo = async (req, res) => {
     if (!username && !phone && !address) {
       return res.status(400).json({
         success: false,
-        message: 'At least one field must be provided to update',
+        message: "At least one field must be provided to update",
       });
     }
 
@@ -765,7 +818,7 @@ export const updateUserBasicInfo = async (req, res) => {
     if (!user) {
       return res.status(404).json({
         success: false,
-        message: 'User not found',
+        message: "User not found",
       });
     }
 
@@ -776,11 +829,11 @@ export const updateUserBasicInfo = async (req, res) => {
     // Update address partially
     if (address) {
       user.address = {
-        street: address.street ?? user.address.street,
-        city: address.city ?? user.address.city,
-        state: address.state ?? user.address.state,
-        postalCode: address.postalCode ?? user.address.postalCode,
-        country: address.country ?? user.address.country,
+        street: address.street ?? user.address?.street ?? "",
+        city: address.city ?? user.address?.city ?? "",
+        state: address.state ?? user.address?.state ?? "",
+        postalCode: address.postalCode ?? address.zipCode ?? user.address?.postalCode ?? "",
+        country: address.country ?? user.address?.country ?? "Bangladesh",
       };
     }
 
@@ -788,7 +841,7 @@ export const updateUserBasicInfo = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message: 'User basic info updated successfully',
+      message: "User basic info updated successfully",
       data: {
         username: user.username,
         email: user.email,
@@ -810,13 +863,13 @@ export const getUserProfile = async (req, res) => {
     const userId = req.user._id;
 
     const user = await User.findById(userId).select(
-      '-password -otp -otpExpired -token',
+      "-password -otp -otpExpired -token",
     );
 
     if (!user) {
       return res.status(404).json({
         success: false,
-        message: 'User not found',
+        message: "User not found",
       });
     }
 
@@ -843,7 +896,7 @@ export const updateUserProfile = async (req, res) => {
     if (!user) {
       return res.status(404).json({
         success: false,
-        message: 'User not found',
+        message: "User not found",
       });
     }
 
@@ -860,36 +913,30 @@ export const updateUserProfile = async (req, res) => {
 
     // Update address if provided
     if (address) {
+      const pCode = address.postalCode || address.zipCode || user.address?.postalCode || "";
       user.address = {
-        street: address.street || user.address?.street || '',
-        city: address.city || user.address?.city || '',
-        state: address.state || user.address?.state || '',
-        zipCode:
-          address.zipCode ||
-          address.postalCode ||
-          user.address?.zipCode ||
-          user.address?.postalCode ||
-          '',
-        country: address.country || user.address?.country || 'Bangladesh',
+        street: address.street || user.address?.street || "",
+        city: address.city || user.address?.city || "",
+        state: address.state || user.address?.state || "",
+        postalCode: pCode,
+        zipCode: pCode,
+        country: address.country || user.address?.country || "Bangladesh",
       };
     }
 
     // Update delivery address if provided
     if (deliveryAddress) {
+      const dpCode = deliveryAddress.postalCode || deliveryAddress.zipCode || user.deliveryAddress?.postalCode || "";
       user.deliveryAddress = {
-        street: deliveryAddress.street || user.deliveryAddress?.street || '',
-        city: deliveryAddress.city || user.deliveryAddress?.city || '',
-        state: deliveryAddress.state || user.deliveryAddress?.state || '',
-        zipCode:
-          deliveryAddress.zipCode ||
-          deliveryAddress.postalCode ||
-          user.deliveryAddress?.zipCode ||
-          user.deliveryAddress?.postalCode ||
-          '',
+        street: deliveryAddress.street || user.deliveryAddress?.street || "",
+        city: deliveryAddress.city || user.deliveryAddress?.city || "",
+        state: deliveryAddress.state || user.deliveryAddress?.state || "",
+        postalCode: dpCode,
+        zipCode: dpCode,
         country:
           deliveryAddress.country ||
           user.deliveryAddress?.country ||
-          'Bangladesh',
+          "Bangladesh",
       };
     }
 
@@ -897,7 +944,7 @@ export const updateUserProfile = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message: 'Profile updated successfully',
+      message: "Profile updated successfully",
       data: {
         username: user.username,
         email: user.email,
@@ -925,13 +972,15 @@ export const saveDiscountToProfile = async (req, res) => {
     if (!couponCode) {
       return res.status(400).json({
         success: false,
-        message: 'Coupon code is required',
+        message: "Coupon code is required",
       });
     }
 
     const user = await User.findById(userId);
     if (!user) {
-      return res.status(404).json({ success: false, message: 'User not found' });
+      return res
+        .status(404)
+        .json({ success: false, message: "User not found" });
     }
 
     // Check if already saved
@@ -942,13 +991,13 @@ export const saveDiscountToProfile = async (req, res) => {
     if (exists) {
       return res.status(400).json({
         success: false,
-        message: 'Discount coupon already saved to your profile',
+        message: "Discount coupon already saved to your profile",
       });
     }
 
     user.savedDiscounts.push({
       couponCode: couponCode.toUpperCase(),
-      title: title || 'Special Promo Discount',
+      title: title || "Special Promo Discount",
       discountAmount: Number(discountAmount) || 0,
       savedAt: new Date(),
     });
@@ -957,7 +1006,7 @@ export const saveDiscountToProfile = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message: 'Discount coupon saved to profile successfully',
+      message: "Discount coupon saved to profile successfully",
       savedDiscounts: user.savedDiscounts,
     });
   } catch (error) {
@@ -969,9 +1018,11 @@ export const saveDiscountToProfile = async (req, res) => {
 export const getSavedDiscounts = async (req, res) => {
   try {
     const userId = req.user._id;
-    const user = await User.findById(userId).select('savedDiscounts');
+    const user = await User.findById(userId).select("savedDiscounts");
     if (!user) {
-      return res.status(404).json({ success: false, message: 'User not found' });
+      return res
+        .status(404)
+        .json({ success: false, message: "User not found" });
     }
 
     return res.status(200).json({
@@ -990,7 +1041,7 @@ export const refreshUserToken = async (req, res) => {
     if (!refreshToken) {
       return res.status(400).json({
         success: false,
-        message: 'Refresh token is required',
+        message: "Refresh token is required",
       });
     }
 
@@ -1004,32 +1055,32 @@ export const refreshUserToken = async (req, res) => {
       if (!user) {
         return res.status(401).json({
           success: false,
-          message: 'User not found',
+          message: "User not found",
         });
       }
 
       const newAccessToken = jwt.sign(
         { id: user._id },
         process.env.SECRET_KEY,
-        { expiresIn: '10m' },
+        { expiresIn: "10m" },
       );
 
       return res.status(200).json({
         success: true,
-        message: 'Token refreshed successfully',
+        message: "Token refreshed successfully",
         accessToken: newAccessToken,
       });
     } catch (error) {
       return res.status(401).json({
         success: false,
-        message: 'Invalid or expired refresh token',
+        message: "Invalid or expired refresh token",
       });
     }
   } catch (error) {
-    console.error('Token refresh error:', error);
+    console.error("Token refresh error:", error);
     return res.status(500).json({
       success: false,
-      message: 'Internal server error',
+      message: "Internal server error",
     });
   }
 };
@@ -1046,7 +1097,7 @@ export const googleAuth = async (req, res) => {
     if (!idToken && (!email || !name)) {
       return res.status(400).json({
         success: false,
-        message: 'Missing required fields: idToken or email/name',
+        message: "Missing required fields: idToken or email/name",
       });
     }
 
@@ -1065,7 +1116,10 @@ export const googleAuth = async (req, res) => {
           photoURL = payload.picture || photoURL;
         }
       } catch (tokenError) {
-        console.warn('Google ID token verification notice:', tokenError.message);
+        console.warn(
+          "Google ID token verification notice:",
+          tokenError.message,
+        );
       }
     }
 
@@ -1073,12 +1127,12 @@ export const googleAuth = async (req, res) => {
     if (!email || !isValidEmail(email)) {
       return res.status(400).json({
         success: false,
-        message: 'Invalid email format',
+        message: "Invalid email format",
       });
     }
 
     const sanitizedEmail = sanitizeEmail(email);
-    const sanitizedUsername = sanitizeUsername(name || email.split('@')[0]);
+    const sanitizedUsername = sanitizeUsername(name || email.split("@")[0]);
 
     try {
       // Check if user already exists by email
@@ -1087,7 +1141,7 @@ export const googleAuth = async (req, res) => {
       if (user) {
         // User exists - update Google auth data
         user.googleId = email; // Update Google ID
-        user.authMethod = 'google'; // Set auth method
+        user.authMethod = "google"; // Set auth method
 
         if (photoURL) {
           user.photoURL = photoURL; // Update profile picture
@@ -1108,23 +1162,23 @@ export const googleAuth = async (req, res) => {
           phone: null, // Optional for Google auth users
           googleId: email, // Store Google ID
           photoURL: photoURL || null, // Store profile picture URL
-          authMethod: 'google', // Set authentication method
+          authMethod: "google", // Set authentication method
           isVerified: true, // Google users are pre-verified
           isLoggedIn: true,
           isProfileComplete: false, // New user needs onboarding/delivery location setup
           address: {
-            street: '',
-            city: '',
-            state: '',
-            postalCode: '',
-            country: 'Bangladesh',
+            street: "",
+            city: "",
+            state: "",
+            postalCode: "",
+            country: "Bangladesh",
           },
           deliveryAddress: {
-            street: '',
-            city: '',
-            state: '',
-            postalCode: '',
-            country: 'Bangladesh',
+            street: "",
+            city: "",
+            state: "",
+            postalCode: "",
+            country: "Bangladesh",
           },
         });
       }
@@ -1133,7 +1187,7 @@ export const googleAuth = async (req, res) => {
       if (user.isBlocked) {
         return res.status(403).json({
           success: false,
-          message: 'Your account has been blocked. Please contact support.',
+          message: "Your account has been blocked. Please contact support.",
         });
       }
 
@@ -1147,13 +1201,13 @@ export const googleAuth = async (req, res) => {
       const accessToken = jwt.sign(
         { id: user._id, email: user.email },
         process.env.SECRET_KEY,
-        { expiresIn: '10m' },
+        { expiresIn: "10m" },
       );
 
       const refreshToken = jwt.sign(
         { id: user._id },
         process.env.REFRESH_SECRET_KEY || process.env.SECRET_KEY,
-        { expiresIn: '120d' },
+        { expiresIn: "120d" },
       );
 
       // Save refresh token to session
@@ -1165,7 +1219,7 @@ export const googleAuth = async (req, res) => {
 
       return res.status(200).json({
         success: true,
-        message: 'Google authentication successful',
+        message: "Google authentication successful",
         accessToken,
         refreshToken,
         user: {
@@ -1179,19 +1233,19 @@ export const googleAuth = async (req, res) => {
         },
       });
     } catch (error) {
-      console.error('Google auth database error:', error);
+      console.error("Google auth database error:", error);
       return res.status(500).json({
         success: false,
-        message: 'Failed to process Google authentication',
+        message: "Failed to process Google authentication",
         error:
-          process.env.NODE_ENV === 'development' ? error.message : undefined,
+          process.env.NODE_ENV === "development" ? error.message : undefined,
       });
     }
   } catch (error) {
-    console.error('Google auth validation error:', error);
+    console.error("Google auth validation error:", error);
     return res.status(500).json({
       success: false,
-      message: 'Google authentication failed',
+      message: "Google authentication failed",
     });
   }
 };
@@ -1203,11 +1257,11 @@ export const getGoogleAuthUrl = (req, res) => {
   if (!process.env.GOOGLE_CLIENT_ID || !process.env.GOOGLE_CLIENT_SECRET) {
     return res.status(500).json({
       success: false,
-      message: 'GOOGLE_CLIENT_ID or GOOGLE_CLIENT_SECRET is missing in .env',
+      message: "GOOGLE_CLIENT_ID or GOOGLE_CLIENT_SECRET is missing in .env",
     });
   }
 
-  const redirectUri = `${req.protocol}://${req.get('host')}/api/user/google/callback`;
+  const redirectUri = `${req.protocol}://${req.get("host")}/api/user/google/callback`;
 
   const oauth2Client = new OAuth2Client(
     process.env.GOOGLE_CLIENT_ID,
@@ -1216,19 +1270,19 @@ export const getGoogleAuthUrl = (req, res) => {
   );
 
   const scopes = [
-    'https://www.googleapis.com/auth/userinfo.profile',
-    'https://www.googleapis.com/auth/userinfo.email',
+    "https://www.googleapis.com/auth/userinfo.profile",
+    "https://www.googleapis.com/auth/userinfo.email",
   ];
 
   const url = oauth2Client.generateAuthUrl({
-    access_type: 'offline',
+    access_type: "offline",
     scope: scopes,
-    prompt: 'consent',
+    prompt: "consent",
   });
 
   return res.status(200).json({
     success: true,
-    message: 'Google authentication URL generated successfully',
+    message: "Google authentication URL generated successfully",
     url,
   });
 };
@@ -1242,12 +1296,12 @@ export const googleAuthCallback = async (req, res) => {
   if (!code) {
     return res.status(400).json({
       success: false,
-      message: 'Authorization code missing in callback request',
+      message: "Authorization code missing in callback request",
     });
   }
 
   try {
-    const redirectUri = `${req.protocol}://${req.get('host')}/api/user/google/callback`;
+    const redirectUri = `${req.protocol}://${req.get("host")}/api/user/google/callback`;
     const oauth2Client = new OAuth2Client(
       process.env.GOOGLE_CLIENT_ID,
       process.env.GOOGLE_CLIENT_SECRET,
@@ -1264,14 +1318,14 @@ export const googleAuthCallback = async (req, res) => {
 
     const payload = ticket.getPayload();
     const email = sanitizeEmail(payload.email);
-    const name = sanitizeUsername(payload.name || email.split('@')[0]);
+    const name = sanitizeUsername(payload.name || email.split("@")[0]);
     const photoURL = payload.picture || null;
 
     let user = await User.findOne({ email });
 
     if (user) {
       user.googleId = email;
-      user.authMethod = 'google';
+      user.authMethod = "google";
       if (photoURL) user.photoURL = photoURL;
       if (!user.isVerified) user.isVerified = true;
       user.isLoggedIn = true;
@@ -1284,12 +1338,24 @@ export const googleAuthCallback = async (req, res) => {
         phone: null,
         googleId: email,
         photoURL,
-        authMethod: 'google',
+        authMethod: "google",
         isVerified: true,
         isLoggedIn: true,
         isProfileComplete: false,
-        address: { street: '', city: '', state: '', postalCode: '', country: 'Bangladesh' },
-        deliveryAddress: { street: '', city: '', state: '', postalCode: '', country: 'Bangladesh' },
+        address: {
+          street: "",
+          city: "",
+          state: "",
+          postalCode: "",
+          country: "Bangladesh",
+        },
+        deliveryAddress: {
+          street: "",
+          city: "",
+          state: "",
+          postalCode: "",
+          country: "Bangladesh",
+        },
       });
     }
 
@@ -1301,13 +1367,13 @@ export const googleAuthCallback = async (req, res) => {
     const accessToken = jwt.sign(
       { id: user._id, email: user.email },
       process.env.SECRET_KEY,
-      { expiresIn: '10m' },
+      { expiresIn: "10m" },
     );
 
     const refreshToken = jwt.sign(
       { id: user._id },
       process.env.REFRESH_SECRET_KEY || process.env.SECRET_KEY,
-      { expiresIn: '120d' },
+      { expiresIn: "120d" },
     );
 
     await Session.create({
@@ -1318,7 +1384,7 @@ export const googleAuthCallback = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message: 'Google authentication via URL callback successful',
+      message: "Google authentication via URL callback successful",
       accessToken,
       refreshToken,
       user: {
@@ -1332,12 +1398,11 @@ export const googleAuthCallback = async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('Google Callback Error:', error);
+    console.error("Google Callback Error:", error);
     return res.status(500).json({
       success: false,
-      message: 'Failed to complete Google authentication via callback',
+      message: "Failed to complete Google authentication via callback",
       error: error.message,
     });
   }
 };
-

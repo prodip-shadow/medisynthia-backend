@@ -33,6 +33,7 @@ const userSchema = new mongoose.Schema(
     otpExpired: { type: Date, default: null },
     registrationOtp: { type: String, default: null },
     registrationOtpExpired: { type: Date, default: null },
+    role: { type: String, enum: ['user', 'retailer'], default: 'user' },
     isProfileComplete: { type: Boolean, default: false },
 
     address: {

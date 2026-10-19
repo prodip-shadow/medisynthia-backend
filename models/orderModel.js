@@ -69,6 +69,10 @@ const orderSchema = new mongoose.Schema({
     type: Number,
     default: 0
   },
+  loyaltyDiscount: {
+    type: Number,
+    default: 0
+  },
   deliveryCharge: {
     type: Number,
     default: 120
@@ -110,6 +114,25 @@ const orderSchema = new mongoose.Schema({
   // Delivery OTP confirmation (#23)
   deliveryOtp: {
     type: String
+  },
+
+  // Delivery Partner & Delivery App Integration (#9)
+  deliveryPartner: {
+    partnerName: { type: String, default: 'Steadfast Courier' },
+    consignmentId: { type: String, default: null },
+    trackingCode: { type: String, default: null },
+    trackingUrl: { type: String, default: null },
+    deliveryStatus: {
+      type: String,
+      enum: ['pending_dispatch', 'dispatched', 'in_transit', 'out_for_delivery', 'delivered', 'returned', 'cancelled'],
+      default: 'pending_dispatch'
+    },
+    dispatchedAt: { type: Date, default: null },
+    estimatedDeliveryDate: { type: Date, default: null },
+    deliveryPayload: { type: mongoose.Schema.Types.Mixed, default: null },
+    deliveryAppResponse: { type: mongoose.Schema.Types.Mixed, default: null },
+    courierNotes: { type: String, default: '' },
+    weight: { type: Number, default: 0.5 },
   }
 }, {
   timestamps: true

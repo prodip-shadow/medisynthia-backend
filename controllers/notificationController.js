@@ -28,8 +28,9 @@ export const getUserNotifications = async (req, res) => {
     const limit = parseInt(req.query.limit) || 20;
     const skip = (page - 1) * limit;
 
+    const isAdminRole = userRole === "admin" || userRole === "super_admin";
     let filter = {};
-    if (userRole === "admin") {
+    if (isAdminRole) {
       filter = {
         $or: [
           { recipient: userId },
@@ -79,7 +80,8 @@ export const getUnreadNotificationCount = async (req, res) => {
     const userRole = req.user?.role || "user";
 
     let filter = { isRead: false };
-    if (userRole === "admin") {
+    const isAdminRole = userRole === "admin" || userRole === "super_admin";
+    if (isAdminRole) {
       filter.$or = [
         { recipient: userId },
         { recipientRole: "admin" },
@@ -144,7 +146,8 @@ export const markAllNotificationsAsRead = async (req, res) => {
     const userRole = req.user?.role || "user";
 
     let filter = { isRead: false };
-    if (userRole === "admin") {
+    const isAdminRole = userRole === "admin" || userRole === "super_admin";
+    if (isAdminRole) {
       filter.$or = [
         { recipient: userId },
         { recipientRole: "admin" },

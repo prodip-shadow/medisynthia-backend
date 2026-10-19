@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import { Comment } from "../models/commentModel.js"; 
 import { Products } from "../models/productModel.js";
 
@@ -51,8 +52,21 @@ export const createComment = async (req, res) => {
       });
     }
 
-    // prevent duplicate comment
-    const alreadyCommented = await Comment.findOne({ userId, productId });
+    // Resolve productId if a slug was provided
+    let resolvedProductId = productId;
+    if (!mongoose.Types.ObjectId.isValid(productId)) {
+      const foundProd = await Products.findOne({ slug: productId });
+      if (foundProd) {
+        resolvedProductId = foundProd._id;
+      }
+    }
+
+    // prevent duplicate active comment
+    const alreadyCommented = await Comment.findOne({ 
+      userId, 
+      productId: resolvedProductId,
+      isDeleted: false 
+    });
 
     if (alreadyCommented) {
       return res.status(409).json({
@@ -63,12 +77,12 @@ export const createComment = async (req, res) => {
 
     const comment = await Comment.create({
       userId,
-      productId,
+      productId: resolvedProductId,
       content,
       rating,
     });
 
-    await recalculateProductRating(productId);
+    await recalculateProductRating(resolvedProductId);
 
     res.status(201).json({
       success: true,
@@ -91,12 +105,21 @@ export const getCommentsByProduct = async (req, res) => {
   try {
     const { productId } = req.params;
 
+    // Resolve productId if a slug was passed
+    let targetId = productId;
+    if (!mongoose.Types.ObjectId.isValid(productId)) {
+      const foundProd = await Products.findOne({ slug: productId });
+      if (foundProd) {
+        targetId = foundProd._id;
+      }
+    }
+
     const comments = await Comment.find({
-      productId,
+      productId: targetId,
       isDeleted: false,
       isApproved: true,
     })
-      .populate("userId", "username email")
+      .populate("userId", "username email photoURL")
       .sort({ createdAt: -1 });
 
     res.status(200).json({

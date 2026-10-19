@@ -8,7 +8,7 @@ import {
   updateChallanDeliveryStatus,
   getAllRequisitionsAdmin,
 } from '../controllers/requisitionController.js';
-import { userAuthentication, adminAuthentication, isVerifiedSeller } from '../middleware/isAuthentication.js';
+import { userAuthentication, adminAuthentication, userOrAdminAuthentication, isVerifiedSeller } from '../middleware/isAuthentication.js';
 
 const router = express.Router();
 
@@ -17,7 +17,7 @@ router.post('/create', userAuthentication, isVerifiedSeller, createRequisition);
 router.get('/feed', userAuthentication, getOpenRequisitionsFeed);
 router.get('/my-requests', userAuthentication, getMyRequisitions);
 router.post('/fulfill/:id', userAuthentication, isVerifiedSeller, fulfillRequisition);
-router.get('/challan/:challanNumber', userAuthentication, getChallanDetails);
+router.get('/challan/:challanNumber', userOrAdminAuthentication, getChallanDetails);
 router.patch('/challan/:challanNumber/status', userAuthentication, updateChallanDeliveryStatus);
 
 // ================= ADMIN OVERSIGHT ROUTE =================
