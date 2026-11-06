@@ -34,6 +34,7 @@ import storeOwnerProductRoute from './routes/storeOwnerProductRoute.js';
 import recommendationRoute from './routes/recommendationRoute.js';
 import userLoyaltyRoute from './routes/userLoyaltyRoute.js';
 import requisitionRoute from './routes/requisitionRoute.js';
+import paymentRoute from './routes/paymentRoute.js';
 
 // Import socket handler
 import setupChatHandlers from "./socketHandlers/chatHandler.js";
@@ -105,6 +106,8 @@ app.use('/loyalty', userLoyaltyRoute);
 app.use('/user-loyalty', userLoyaltyRoute);
 app.use('/requisition', requisitionRoute);
 app.use('/api/requisition', requisitionRoute);
+app.use('/payment', paymentRoute);
+app.use('/api/payment', paymentRoute);
 app.use('/', contactRoute);
 
 // Global error handling middleware

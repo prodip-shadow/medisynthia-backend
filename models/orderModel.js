@@ -84,13 +84,41 @@ const orderSchema = new mongoose.Schema({
   shippingAddress: addressSchema,
   paymentMethod: {
     type: String,
-    enum: ['credit_card', 'debit_card', 'paypal', 'cash_on_delivery'],
+    enum: ['credit_card', 'debit_card', 'paypal', 'cash_on_delivery', 'sslcommerz'],
     required: true
   },
   paymentStatus: {
     type: String,
     enum: ['pending', 'completed', 'failed', 'refunded'],
     default: 'pending'
+  },
+  transactionId: {
+    type: String,
+    default: null,
+  },
+  sslSessionKey: {
+    type: String,
+    default: null,
+  },
+  bankTranId: {
+    type: String,
+    default: null,
+  },
+  cardType: {
+    type: String,
+    default: null,
+  },
+  cardBrand: {
+    type: String,
+    default: null,
+  },
+  paidAt: {
+    type: Date,
+    default: null,
+  },
+  paymentDetails: {
+    type: mongoose.Schema.Types.Mixed,
+    default: null,
   },
   orderStatus: {
     type: String,
@@ -138,8 +166,8 @@ const orderSchema = new mongoose.Schema({
   timestamps: true
 });
 
-// Generate order ID and Delivery OTP before saving
-orderSchema.pre('save', function (next) {
+// Generate order ID and Delivery OTP before validation
+orderSchema.pre('validate', function (next) {
   if (!this.orderId) {
     const timestamp = Date.now();
     const random = Math.floor(Math.random() * 1000);

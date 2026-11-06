@@ -9,6 +9,7 @@ import { calculateBuyingHistoryDiscount } from '../utils/buyingHistoryDiscountHe
 import { broadcastLiveNotification } from '../socketHandlers/chatHandler.js';
 import { generateInvoiceHtml } from '../utils/invoiceHelper.js';
 import { dispatchToDeliveryApp, handleDeliveryWebhook, SUPPORTED_CARRIERS } from '../utils/deliveryAppHelper.js';
+import { initiateSslSession } from './paymentController.js';
 
 // Create new order
 export const createOrder = async (req, res) => {
@@ -309,10 +310,29 @@ export const createOrder = async (req, res) => {
       console.error("Live notification error on order creation:", notifErr);
     }
 
+    let paymentUrl = null;
+    if (paymentMethod === 'sslcommerz') {
+      try {
+        const sslRes = await initiateSslSession(order, {
+          name: req.user.name,
+          email: req.user.email,
+          phone: req.user.phone
+        });
+        paymentUrl = sslRes.gatewayUrl;
+      } catch (sslErr) {
+        console.error("SSLCommerz initiation error:", sslErr);
+        return res.status(500).json({
+          success: false,
+          message: `Failed to initialize SSLCommerz gateway: ${sslErr.message}`
+        });
+      }
+    }
+
     return res.status(201).json({
       success: true,
-      message: "Order created successfully",
+      message: paymentUrl ? "Order created. Redirecting to payment..." : "Order created successfully",
       order: populatedOrder,
+      paymentUrl,
       remainingCartItems: cart.items
     });
 
@@ -1392,6 +1412,7 @@ export const createGuestOrder = async (req, res) => {
     };
 
     const order = await Order.create({
+      orderId: req.body.orderId || undefined,
       userId: null,
       isGuestOrder: true,
       guestInfo: {
@@ -1437,10 +1458,25 @@ export const createGuestOrder = async (req, res) => {
       console.error("Live notification error on guest order creation:", notifErr);
     }
 
+    let paymentUrl = null;
+    if (paymentMethod === 'sslcommerz') {
+      try {
+        const sslRes = await initiateSslSession(order, guestInfo);
+        paymentUrl = sslRes.gatewayUrl;
+      } catch (sslErr) {
+        console.error("SSLCommerz initiation error in guest order:", sslErr);
+        return res.status(500).json({
+          success: false,
+          message: `Failed to initialize SSLCommerz gateway: ${sslErr.message}`
+        });
+      }
+    }
+
     return res.status(201).json({
       success: true,
-      message: "Guest order created successfully",
+      message: paymentUrl ? "Guest order created. Redirecting to payment..." : "Guest order created successfully",
       order,
+      paymentUrl,
     });
   } catch (error) {
     console.error("Error creating guest order:", error);

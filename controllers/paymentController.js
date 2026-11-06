@@ -1,0 +1,363 @@
+import axios from 'axios';
+import { Order } from '../models/orderModel.js';
+import { User } from '../models/userModel.js';
+import { Cart } from '../models/cartModel.js';
+import { broadcastLiveNotification } from '../socketHandlers/chatHandler.js';
+
+// Helper function to initiate an SSLCommerz payment session
+export const initiateSslSession = async (order, customerOverride = {}) => {
+  const storeId = process.env.SSLCOMMERZ_STORE_ID;
+  const storePasswd = process.env.SSLCOMMERZ_STORE_PASSWORD;
+  const baseUrl = process.env.SSLCOMMERZ_BASE_URL || 'https://sandbox.sslcommerz.com';
+  const backendUrl = process.env.BACKEND_URL || 'http://localhost:8080';
+
+  if (!storeId || !storePasswd) {
+    throw new Error('SSLCOMMERZ credentials (STORE_ID, STORE_PASSWORD) are not configured');
+  }
+
+  const cusName = customerOverride.name || order.guestInfo?.name || order.userId?.name || 'Valued Customer';
+  const cusEmail = customerOverride.email || order.guestInfo?.email || order.userId?.email || 'customer@medisynthia.com';
+  const cusPhone = customerOverride.phone || order.guestInfo?.phone || order.userId?.phone || '01700000000';
+  const cusStreet = order.shippingAddress?.street || 'Dhaka';
+  const cusCity = order.shippingAddress?.city || 'Dhaka';
+  const cusState = order.shippingAddress?.state || 'Dhaka';
+  const cusPostcode = order.shippingAddress?.zipCode || '1200';
+  const cusCountry = order.shippingAddress?.country || 'Bangladesh';
+
+  const productNames = (order.items || []).map(i => i.name).slice(0, 3).join(', ') || 'Medicine and Healthcare';
+
+  const postData = new URLSearchParams();
+  postData.append('store_id', storeId);
+  postData.append('store_passwd', storePasswd);
+  postData.append('total_amount', Number(order.totalAmount).toFixed(2));
+  postData.append('currency', 'BDT');
+  postData.append('tran_id', order.orderId);
+  postData.append('success_url', `${backendUrl}/payment/sslcommerz/success/${order.orderId}`);
+  postData.append('fail_url', `${backendUrl}/payment/sslcommerz/fail/${order.orderId}`);
+  postData.append('cancel_url', `${backendUrl}/payment/sslcommerz/cancel/${order.orderId}`);
+  postData.append('ipn_url', `${backendUrl}/payment/sslcommerz/ipn`);
+  postData.append('shipping_method', 'Courier');
+  postData.append('product_name', productNames);
+  postData.append('product_category', 'Healthcare');
+  postData.append('product_profile', 'general');
+  postData.append('cus_name', cusName);
+  postData.append('cus_email', cusEmail);
+  postData.append('cus_add1', cusStreet);
+  postData.append('cus_city', cusCity);
+  postData.append('cus_state', cusState);
+  postData.append('cus_postcode', cusPostcode);
+  postData.append('cus_country', cusCountry);
+  postData.append('cus_phone', cusPhone);
+  postData.append('ship_name', cusName);
+  postData.append('ship_add1', cusStreet);
+  postData.append('ship_city', cusCity);
+  postData.append('ship_state', cusState);
+  postData.append('ship_postcode', cusPostcode);
+  postData.append('ship_country', cusCountry);
+
+  const response = await axios.post(`${baseUrl}/gwprocess/v4/api.php`, postData.toString(), {
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    timeout: 30000,
+  });
+
+  const data = response.data;
+  if (data.status === 'SUCCESS' && data.GatewayPageURL) {
+    if (data.sessionkey) {
+      order.sslSessionKey = data.sessionkey;
+      await order.save();
+    }
+    return {
+      success: true,
+      gatewayUrl: data.GatewayPageURL,
+      sessionKey: data.sessionkey,
+    };
+  } else {
+    throw new Error(data.failedreason || 'Failed to initiate SSLCommerz payment session');
+  }
+};
+
+// API handler to initialize or retry payment for an existing order
+export const initOrderPayment = async (req, res) => {
+  try {
+    const { orderId } = req.params;
+    const order = await Order.findOne({ orderId }).populate('userId', 'name email phone');
+
+    if (!order) {
+      return res.status(404).json({
+        success: false,
+        message: 'Order not found',
+      });
+    }
+
+    if (order.paymentStatus === 'completed') {
+      return res.status(400).json({
+        success: false,
+        message: 'This order is already paid',
+      });
+    }
+
+    const paymentResult = await initiateSslSession(order);
+    return res.status(200).json({
+      success: true,
+      paymentUrl: paymentResult.gatewayUrl,
+      orderId: order.orderId,
+    });
+  } catch (error) {
+    console.error('Error initiating order payment:', error);
+    return res.status(500).json({
+      success: false,
+      message: error.message || 'Failed to initialize payment gateway',
+    });
+  }
+};
+
+// SSLCommerz Success Callback (POST)
+export const sslPaymentSuccess = async (req, res) => {
+  try {
+    const { orderId } = req.params;
+    const paymentData = req.body || {};
+    const frontUrl = process.env.FRONT_URL || 'http://localhost:3000';
+
+    const order = await Order.findOne({ orderId }).populate('userId');
+    if (!order) {
+      const redirectUrl = `${frontUrl}/confirmation?orderId=${orderId}&payment=error&message=OrderNotFound`;
+      return renderRedirect(res, redirectUrl, 'Order not found');
+    }
+
+    // Verify transaction with SSLCommerz validation API
+    const storeId = process.env.SSLCOMMERZ_STORE_ID;
+    const storePasswd = process.env.SSLCOMMERZ_STORE_PASSWORD;
+    const baseUrl = process.env.SSLCOMMERZ_BASE_URL || 'https://sandbox.sslcommerz.com';
+
+    let isValid = false;
+    let validatedInfo = {};
+
+    if (paymentData.val_id && storeId && storePasswd) {
+      try {
+        const valUrl = `${baseUrl}/validator/api/validationserverAPI.php?val_id=${paymentData.val_id}&store_id=${storeId}&store_passwd=${storePasswd}&v=1&format=json`;
+        const valResponse = await axios.get(valUrl, { timeout: 20000 });
+        if (valResponse.data?.status === 'VALID' || valResponse.data?.status === 'VALIDATED') {
+          isValid = true;
+          validatedInfo = valResponse.data;
+        }
+      } catch (valErr) {
+        console.warn('Validation API error, checking callback status:', valErr.message);
+      }
+    }
+
+    // Fallback verification from callback parameters
+    if (!isValid && (paymentData.status === 'VALID' || paymentData.status === 'VALIDATED')) {
+      isValid = true;
+    }
+
+    if (isValid) {
+      order.paymentStatus = 'completed';
+      if (order.orderStatus === 'Pending') {
+        order.orderStatus = 'Confirmed';
+      }
+      order.transactionId = paymentData.bank_tran_id || paymentData.val_id || paymentData.tran_id || `TXN${Date.now()}`;
+      order.bankTranId = paymentData.bank_tran_id || null;
+      order.cardType = paymentData.card_type || null;
+      order.cardBrand = paymentData.card_brand || null;
+      order.paidAt = new Date();
+      order.paymentDetails = {
+        ...paymentData,
+        ...validatedInfo,
+      };
+
+      await order.save();
+
+      // Clear registered user's cart if applicable
+      if (order.userId?._id) {
+        try {
+          await Cart.findOneAndUpdate(
+            { userId: order.userId._id },
+            { $set: { items: [], couponDiscount: 0, appliedCoupon: { code: null, discountType: null, discountValue: 0, discountAmount: 0 } } }
+          );
+        } catch (cErr) {
+          console.warn('Could not clear cart after payment:', cErr.message);
+        }
+      }
+
+      // Notify admin
+      try {
+        await broadcastLiveNotification({
+          recipientRole: 'admin',
+          title: 'Payment Received',
+          message: `Order #${order.orderId} paid ৳${order.totalAmount} via SSLCommerz (${paymentData.card_type || 'Online'})`,
+          type: 'payment_received',
+          link: `/admin/order/${order._id}`,
+          metadata: { orderId: order.orderId, totalAmount: order.totalAmount },
+        });
+      } catch (nErr) {}
+
+      const redirectUrl = `${frontUrl}/confirmation?orderId=${order.orderId}&payment=success`;
+      return renderRedirect(res, redirectUrl, 'Payment successful! Redirecting to confirmation...');
+    } else {
+      order.paymentStatus = 'failed';
+      order.paymentDetails = paymentData;
+      await order.save();
+
+      const redirectUrl = `${frontUrl}/confirmation?orderId=${order.orderId}&payment=failed&reason=ValidationFailed`;
+      return renderRedirect(res, redirectUrl, 'Payment validation failed.');
+    }
+  } catch (error) {
+    console.error('Error in sslPaymentSuccess:', error);
+    const frontUrl = process.env.FRONT_URL || 'http://localhost:3000';
+    const redirectUrl = `${frontUrl}/confirmation?payment=error&message=${encodeURIComponent(error.message)}`;
+    return renderRedirect(res, redirectUrl, 'Error processing payment.');
+  }
+};
+
+// SSLCommerz Failure Callback (POST)
+export const sslPaymentFail = async (req, res) => {
+  try {
+    const { orderId } = req.params;
+    const paymentData = req.body || {};
+    const frontUrl = process.env.FRONT_URL || 'http://localhost:3000';
+
+    if (orderId) {
+      await Order.findOneAndUpdate(
+        { orderId },
+        {
+          $set: {
+            paymentStatus: 'failed',
+            paymentDetails: paymentData,
+          },
+        }
+      );
+    }
+
+    const redirectUrl = `${frontUrl}/confirmation?orderId=${orderId || ''}&payment=failed&reason=${encodeURIComponent(paymentData.error || 'Payment failed')}`;
+    return renderRedirect(res, redirectUrl, 'Payment was unsuccessful. Redirecting...');
+  } catch (error) {
+    console.error('Error in sslPaymentFail:', error);
+    const frontUrl = process.env.FRONT_URL || 'http://localhost:3000';
+    return renderRedirect(res, `${frontUrl}/checkout?payment=failed`, 'Redirecting to checkout...');
+  }
+};
+
+// SSLCommerz Cancel Callback (POST)
+export const sslPaymentCancel = async (req, res) => {
+  try {
+    const { orderId } = req.params;
+    const frontUrl = process.env.FRONT_URL || 'http://localhost:3000';
+
+    if (orderId) {
+      await Order.findOneAndUpdate(
+        { orderId },
+        {
+          $set: {
+            paymentStatus: 'failed',
+            paymentDetails: req.body || {},
+          },
+        }
+      );
+    }
+
+    const redirectUrl = `${frontUrl}/confirmation?orderId=${orderId || ''}&payment=cancelled`;
+    return renderRedirect(res, redirectUrl, 'Payment cancelled. Redirecting...');
+  } catch (error) {
+    console.error('Error in sslPaymentCancel:', error);
+    const frontUrl = process.env.FRONT_URL || 'http://localhost:3000';
+    return renderRedirect(res, `${frontUrl}/checkout?payment=cancelled`, 'Redirecting to checkout...');
+  }
+};
+
+// SSLCommerz IPN (Instant Payment Notification)
+export const sslPaymentIPN = async (req, res) => {
+  try {
+    const paymentData = req.body || {};
+    const { tran_id, val_id, status } = paymentData;
+
+    if (!tran_id || !val_id) {
+      return res.status(400).json({ success: false, message: 'Invalid IPN payload' });
+    }
+
+    const order = await Order.findOne({ orderId: tran_id });
+    if (!order) {
+      return res.status(404).json({ success: false, message: 'Order not found' });
+    }
+
+    if (status === 'VALID' || status === 'VALIDATED') {
+      order.paymentStatus = 'completed';
+      if (order.orderStatus === 'Pending') order.orderStatus = 'Confirmed';
+      order.transactionId = paymentData.bank_tran_id || val_id;
+      order.bankTranId = paymentData.bank_tran_id || null;
+      order.cardType = paymentData.card_type || null;
+      order.cardBrand = paymentData.card_brand || null;
+      order.paidAt = new Date();
+      order.paymentDetails = paymentData;
+      await order.save();
+    }
+
+    return res.status(200).json({ success: true, message: 'IPN handled successfully' });
+  } catch (error) {
+    console.error('Error in sslPaymentIPN:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Helper to safely render an HTML redirect response
+function renderRedirect(res, url, message) {
+  res.set('Content-Type', 'text/html');
+  return res.send(`
+    <!DOCTYPE html>
+    <html lang="en">
+      <head>
+        <meta charset="UTF-8">
+        <meta http-equiv="refresh" content="0;url=${url}">
+        <title>Redirecting...</title>
+        <script>
+          window.location.replace(${JSON.stringify(url)});
+        </script>
+        <style>
+          body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            margin: 0;
+            background: #f9fafb;
+            color: #374151;
+          }
+          .card {
+            background: #ffffff;
+            padding: 2rem;
+            border-radius: 1rem;
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);
+            text-align: center;
+            max-width: 400px;
+          }
+          .spinner {
+            border: 3px solid #e5e7eb;
+            border-top: 3px solid #059669;
+            border-radius: 50%;
+            width: 32px;
+            height: 32px;
+            animation: spin 1s linear infinite;
+            margin: 0 auto 1rem;
+          }
+          @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+          }
+          a {
+            color: #059669;
+            text-decoration: underline;
+            font-size: 0.875rem;
+          }
+        </style>
+      </head>
+      <body>
+        <div class="card">
+          <div class="spinner"></div>
+          <p>${message}</p>
+          <a href="${url}">Click here if not redirected automatically</a>
+        </div>
+      </body>
+    </html>
+  `);
+}
+
