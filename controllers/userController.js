@@ -1086,42 +1086,79 @@ export const refreshUserToken = async (req, res) => {
 };
 
 /**
- * Google Authentication Handler
- * Verifies Google ID token and creates/updates user in MongoDB
+ * Google Authentication Handler (Google OAuth 2.0 — no Firebase)
+ * Accepts either:
+ *   - `code`    : authorization code from Google Identity Services popup
+ *                 (exchanged here with GOOGLE_CLIENT_SECRET), or
+ *   - `idToken` : a Google-issued ID token.
+ * User info is taken ONLY from the verified Google payload, then the user is
+ * created/updated in MongoDB.
  */
 export const googleAuth = async (req, res) => {
   try {
-    let { idToken, name, email, photoURL } = req.body;
+    const { code, idToken } = req.body;
 
-    // Validate required fields
-    if (!idToken && (!email || !name)) {
+    if (!code && !idToken) {
       return res.status(400).json({
         success: false,
-        message: "Missing required fields: idToken or email/name",
+        message: "Missing required field: code or idToken",
       });
     }
 
-    // Verify token with Google OAuth Client if GOOGLE_CLIENT_ID is set
-    if (process.env.GOOGLE_CLIENT_ID && idToken) {
-      try {
+    if (!process.env.GOOGLE_CLIENT_ID) {
+      return res.status(500).json({
+        success: false,
+        message: "GOOGLE_CLIENT_ID is missing in .env",
+      });
+    }
+
+    let payload;
+    try {
+      if (code) {
+        if (!process.env.GOOGLE_CLIENT_SECRET) {
+          return res.status(500).json({
+            success: false,
+            message: "GOOGLE_CLIENT_SECRET is missing in .env",
+          });
+        }
+        // "postmessage" is the redirect_uri used by the GIS popup code flow
+        const client = new OAuth2Client(
+          process.env.GOOGLE_CLIENT_ID,
+          process.env.GOOGLE_CLIENT_SECRET,
+          "postmessage",
+        );
+        const { tokens } = await client.getToken(code);
+        const ticket = await client.verifyIdToken({
+          idToken: tokens.id_token,
+          audience: process.env.GOOGLE_CLIENT_ID,
+        });
+        payload = ticket.getPayload();
+      } else {
         const client = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
         const ticket = await client.verifyIdToken({
           idToken,
           audience: process.env.GOOGLE_CLIENT_ID,
         });
-        const payload = ticket.getPayload();
-        if (payload) {
-          email = payload.email || email;
-          name = payload.name || name;
-          photoURL = payload.picture || photoURL;
-        }
-      } catch (tokenError) {
-        console.warn(
-          "Google ID token verification notice:",
-          tokenError.message,
-        );
+        payload = ticket.getPayload();
       }
+    } catch (tokenError) {
+      console.warn("Google token verification failed:", tokenError.message);
+      return res.status(401).json({
+        success: false,
+        message: "Invalid or expired Google credentials",
+      });
     }
+
+    if (!payload?.email || payload.email_verified === false) {
+      return res.status(401).json({
+        success: false,
+        message: "Google account email is not verified",
+      });
+    }
+
+    const email = payload.email;
+    const name = payload.name || payload.email.split("@")[0];
+    const photoURL = payload.picture || null;
 
     // Verify email format
     if (!email || !isValidEmail(email)) {
