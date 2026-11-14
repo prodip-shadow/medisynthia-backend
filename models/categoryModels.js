@@ -6,6 +6,7 @@ const categorySchema = new mongoose.Schema(
     slug: { type: String, unique: true, sparse: true, lowercase: true, trim: true },
     description: { type: String },
     imageUrl: { type: String },
+    bannerUrl: { type: String, default: null },
     // discount percentage applied to all products in this category (0-100)
     discountPercentage: { type: Number, default: 0 }
   },

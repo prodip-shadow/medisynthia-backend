@@ -1,6 +1,14 @@
 import express from "express";
+import fs from "fs";
+import path from "path";
+import { fileURLToPath } from "url";
 import upload from "../middleware/upload.js";
 import Chat from "../models/chatModel.js";
+import { getIO } from "../socketHandlers/chatHandler.js";
+import { isCloudinaryConfigured, uploadToCloudinary } from "../config/cloudinary.js";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 const router = express.Router();
 
@@ -15,18 +23,34 @@ router.post("/", upload.single('file'), async (req, res) => {
     
     if (!senderId || !receiverId || !senderType) {
       // Clean up the uploaded file if validation fails
-      if (req.file) {
+      if (req.file && fs.existsSync(req.file.path)) {
         fs.unlinkSync(req.file.path);
       }
       return res.status(400).json({ error: "Sender, receiver IDs and sender type are required" });
     }
 
-    // Save file information to database
+    if (!isCloudinaryConfigured()) {
+      if (req.file && fs.existsSync(req.file.path)) {
+        fs.unlinkSync(req.file.path);
+      }
+      return res.status(500).json({
+        success: false,
+        error: "Cloudinary is not configured. Please set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET in .env",
+      });
+    }
+
+    // Upload file to Cloudinary and remove temporary local file
+    const cloudinaryUrl = await uploadToCloudinary(req.file.path, "medisynthia/chat");
+    if (req.file && fs.existsSync(req.file.path)) {
+      fs.unlinkSync(req.file.path);
+    }
+
+    // Save Cloudinary URL in database
     const chatMessage = new Chat({
       senderId,
       receiverId,
       message: message || '', // Optional text message with file
-      fileUrl: `/chat/${req.file.filename}`,
+      fileUrl: cloudinaryUrl,
       fileName: req.file.originalname,
       fileSize: req.file.size,
       fileType: req.file.mimetype,
@@ -36,27 +60,39 @@ router.post("/", upload.single('file'), async (req, res) => {
 
     await chatMessage.save();
 
+    const payload = {
+      _id: chatMessage._id,
+      senderId,
+      receiverId,
+      message: chatMessage.message,
+      fileUrl: chatMessage.fileUrl,
+      fileName: chatMessage.fileName,
+      fileSize: chatMessage.fileSize,
+      fileType: chatMessage.fileType,
+      senderType,
+      timestamp: chatMessage.timestamp,
+      read: false,
+    };
+
+    // Emit live socket event to receiver and admin room
+    const io = getIO();
+    if (io) {
+      io.to(receiverId.toString()).emit("receiveDirectMessage", payload);
+      if (senderType === "user") {
+        io.to("admin").emit("receiveDirectMessage", payload);
+      }
+    }
+
     res.json({
       success: true,
       message: "File uploaded successfully",
-      data: {
-        _id: chatMessage._id,
-        senderId,
-        receiverId,
-        message: chatMessage.message,
-        fileUrl: chatMessage.fileUrl,
-        fileName: chatMessage.fileName,
-        fileSize: chatMessage.fileSize,
-        fileType: chatMessage.fileType,
-        senderType,
-        timestamp: chatMessage.timestamp
-      }
+      data: payload,
     });
   } catch (error) {
     console.error("Error uploading file:", error);
     
     // Clean up the uploaded file if error occurs
-    if (req.file) {
+    if (req.file && fs.existsSync(req.file.path)) {
       fs.unlinkSync(req.file.path);
     }
     

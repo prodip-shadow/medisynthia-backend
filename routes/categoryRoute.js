@@ -5,12 +5,17 @@ import { adminAuthentication } from "../middleware/isAuthentication.js";
 
 const router = express.Router();
 
-router.post("/", uploadCategoryImage.single("image"), addCategory);
+const uploadCategoryFields = uploadCategoryImage.fields([
+  { name: "image", maxCount: 1 },
+  { name: "banner", maxCount: 1 },
+]);
+
+router.post("/", uploadCategoryFields, addCategory);
 router.get("/", getCategory);
 router.get("/slug/:slug", getCategoryBySlug);
 router.get("/admin/", adminAuthentication, getCategory);
 router.delete("/:id", adminAuthentication, deleteCategory);
-router.put("/:id", adminAuthentication, uploadCategoryImage.single("image"), updateCategory);
+router.put("/:id", adminAuthentication, uploadCategoryFields, updateCategory);
 router.get('/searchcategory', searchCategory);
 
 

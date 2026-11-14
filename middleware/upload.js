@@ -34,8 +34,14 @@ const fileFilter = (req, file, cb) => {
   // Allow images, documents, PDFs, and common file types
   const allowedTypes = [
     'image/jpeg',
+    'image/jpg',
     'image/png',
     'image/gif',
+    'image/webp',
+    'image/avif',
+    'image/bmp',
+    'image/heic',
+    'image/heif',
     'application/pdf',
     'application/msword',
     'application/vnd.openxmlformats-officedocument.wordprocessingml.document',

@@ -49,7 +49,6 @@ const corsOrigins = process.env.CORS_ORIGINS
 
 // Express app
 const app = express();
-app.use('/upload', uploadRoute);
 
 // CORS Configuration with all HTTP methods - Allow all origins for messenger
 const corsOptions = {
@@ -63,6 +62,7 @@ const corsOptions = {
 };
 
 app.use(cors(corsOptions));
+app.use('/upload', uploadRoute);
 // Middleware
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));

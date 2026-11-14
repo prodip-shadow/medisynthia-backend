@@ -49,20 +49,26 @@ export const generateInvoiceHtml = (order) => {
   <meta charset="UTF-8">
   <title>Invoice #${order.orderId}</title>
   <style>
-    body { font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; color: #333; margin: 0; padding: 20px; background-color: #f9f9f9; }
-    .invoice-card { max-width: 800px; margin: 0 auto; background: #fff; padding: 30px; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.08); }
-    .header { display: flex; justify-content: space-between; align-items: center; border-bottom: 2px solid #00a859; padding-bottom: 20px; margin-bottom: 25px; }
+    @page { size: A4 portrait; margin: 12mm; }
+    * { box-sizing: border-box; }
+    body { font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; color: #333; margin: 0; padding: 20px; background-color: #f3f4f6; }
+    .invoice-card { width: 210mm; min-height: 297mm; margin: 0 auto; background: #fff; padding: 18mm 16mm; border-radius: 6px; box-shadow: 0 4px 16px rgba(0,0,0,0.08); display: flex; flex-direction: column; }
+    .header { display: flex; justify-content: space-between; align-items: center; border-bottom: 2px solid #00a859; padding-bottom: 16px; margin-bottom: 22px; }
     .brand-name { font-size: 28px; font-weight: bold; color: #00a859; }
-    .invoice-title { font-size: 22px; color: #555; text-transform: uppercase; letter-spacing: 1px; }
-    .info-grid { display: flex; justify-content: space-between; margin-bottom: 25px; font-size: 14px; line-height: 1.6; }
-    .table { width: 100%; border-collapse: collapse; margin-bottom: 25px; font-size: 14px; }
-    .table th { background-color: #f2f8f5; color: #00a859; padding: 12px 10px; text-align: left; border-bottom: 2px solid #00a859; }
-    .totals { width: 300px; margin-left: auto; font-size: 14px; line-height: 1.8; }
+    .invoice-title { font-size: 20px; color: #555; text-transform: uppercase; letter-spacing: 1px; }
+    .info-grid { display: flex; justify-content: space-between; margin-bottom: 22px; font-size: 13px; line-height: 1.6; }
+    .table { width: 100%; border-collapse: collapse; margin-bottom: 22px; font-size: 13px; }
+    .table th { background-color: #f2f8f5; color: #00a859; padding: 10px; text-align: left; border-bottom: 2px solid #00a859; }
+    .totals { width: 280px; margin-left: auto; font-size: 13px; line-height: 1.8; }
     .totals div { display: flex; justify-content: space-between; padding: 4px 0; }
-    .grand-total { font-weight: bold; font-size: 18px; color: #00a859; border-top: 2px solid #00a859; padding-top: 8px; margin-top: 8px; }
-    .badge { display: inline-block; padding: 4px 10px; border-radius: 12px; font-size: 12px; font-weight: bold; background: #e6f7ef; color: #00a859; }
-    .footer { text-align: center; margin-top: 40px; padding-top: 20px; border-top: 1px solid #eee; font-size: 12px; color: #777; }
-    @media print { body { background: #fff; padding: 0; } .invoice-card { box-shadow: none; border-radius: 0; max-width: 100%; } }
+    .grand-total { font-weight: bold; font-size: 17px; color: #00a859; border-top: 2px solid #00a859; padding-top: 8px; margin-top: 8px; }
+    .badge { display: inline-block; padding: 3px 10px; border-radius: 12px; font-size: 11px; font-weight: bold; background: #e6f7ef; color: #00a859; }
+    .footer { text-align: center; margin-top: auto; padding-top: 20px; border-top: 1px solid #eee; font-size: 12px; color: #777; }
+    @media print {
+      body { background: #fff; padding: 0; }
+      .invoice-card { width: 100%; min-height: auto; box-shadow: none; border-radius: 0; padding: 0; margin: 0; }
+      .no-print { display: none !important; }
+    }
   </style>
 </head>
 <body>

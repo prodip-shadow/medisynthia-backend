@@ -136,6 +136,11 @@ const requisitionSchema = new mongoose.Schema({
     required: true
   },
   items: [requisitionItemSchema],
+  targetType: {
+    type: String,
+    enum: ['retailer', 'store_owner', 'all'],
+    default: 'store_owner'
+  },
   status: {
     type: String,
     enum: ['open', 'partially_fulfilled', 'fulfilled', 'cancelled'],

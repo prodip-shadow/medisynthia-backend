@@ -9,7 +9,10 @@ import '../models/adminModel.js';
 export const createRequisition = async (req, res) => {
   try {
     const userId = req.user._id;
-    const { items, notes } = req.body;
+    const { items, notes, targetType } = req.body;
+    const validTargetType = ['retailer', 'store_owner', 'all'].includes(targetType)
+      ? targetType
+      : 'store_owner';
 
     if (!items || !Array.isArray(items) || items.length === 0) {
       return res.status(400).json({
@@ -50,6 +53,7 @@ export const createRequisition = async (req, res) => {
     const newRequisition = await Requisition.create({
       requestingStore: retailer._id,
       requestedBy: userId,
+      targetType: validTargetType,
       items: validatedItems,
       notes: notes ? notes.trim() : '',
       status: 'open',
@@ -86,7 +90,7 @@ export const getOpenRequisitionsFeed = async (req, res) => {
     const page = parseInt(req.query.page) || 1;
     const limit = parseInt(req.query.limit) || 20;
     const skip = (page - 1) * limit;
-    const { search, urgency, status } = req.query;
+    const { search, urgency, status, targetType } = req.query;
 
     const filter = {};
     if (status) {
@@ -109,11 +113,27 @@ export const getOpenRequisitionsFeed = async (req, res) => {
       filter['items.urgency'] = urgency;
     }
 
+    if (targetType === 'retailer') {
+      filter.targetType = 'retailer';
+    } else if (targetType === 'store_owner') {
+      filter.$and = filter.$and || [];
+      filter.$and.push({
+        $or: [
+          { targetType: 'store_owner' },
+          { targetType: { $exists: false } },
+          { targetType: 'all' },
+        ],
+      });
+    }
+
     if (search) {
-      filter.$or = [
-        { 'items.medicineName': { $regex: search, $options: 'i' } },
-        { 'items.genericName': { $regex: search, $options: 'i' } },
-      ];
+      filter.$and = filter.$and || [];
+      filter.$and.push({
+        $or: [
+          { 'items.medicineName': { $regex: search, $options: 'i' } },
+          { 'items.genericName': { $regex: search, $options: 'i' } },
+        ],
+      });
     }
 
     const requisitions = await Requisition.find(filter)
@@ -258,10 +278,10 @@ export const fulfillRequisition = async (req, res) => {
       };
     });
 
-    // Generate unique Challan Number (e.g. CHAL-261014-9821)
+    // Generate unique Invoice Number (e.g. INV-261014-9821)
     const timestamp = Date.now().toString().slice(-6);
     const random = Math.floor(1000 + Math.random() * 9000);
-    const challanNumber = `CHAL-${timestamp}-${random}`;
+    const challanNumber = `INV-${timestamp}-${random}`;
     const fulfillmentId = `FUL-${timestamp}-${random}`;
 
     const newFulfillment = {
@@ -576,7 +596,7 @@ export const fulfillRequisitionByAdmin = async (req, res) => {
 
     const timestamp = Date.now().toString().slice(-6);
     const random = Math.floor(1000 + Math.random() * 9000);
-    const challanNumber = `CHAL-${timestamp}-${random}`;
+    const challanNumber = `INV-${timestamp}-${random}`;
     const fulfillmentId = `FUL-${timestamp}-${random}`;
 
     const newFulfillment = {

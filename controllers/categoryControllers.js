@@ -14,7 +14,11 @@ export const addCategory = async (req, res) => {
     const { name, description } = req.body;
     const discountPercentage = Number(req.body.discountPercentage);
 
-    const file = req.file;
+    const file = req.files?.image?.[0] || req.file;
+    const bannerFile = req.files?.banner?.[0];
+    const resolvedBannerUrl = bannerFile
+      ? `/uploads/category/${bannerFile.filename}`
+      : req.body.bannerUrl?.trim() || null;
 
     if (!name) {
       return res.status(400).json({ message: "Category name is required" });
@@ -38,6 +42,7 @@ export const addCategory = async (req, res) => {
       slug: generatedSlug,
       description,
       imageUrl: file ? `/uploads/category/${file.filename}` : null,
+      bannerUrl: resolvedBannerUrl,
       discountPercentage,
     });
 
@@ -190,7 +195,8 @@ export const updateCategory = async (req, res) => {
     const { id } = req.params;
     const { name, description, slug } = req.body;
     const discountPercentage = Number(req.body.discountPercentage);
-    const file = req.file;
+    const file = req.files?.image?.[0] || req.file;
+    const bannerFile = req.files?.banner?.[0];
     const category = await Category.findById(id);
     if (!category) {
       return res.status(404).json({ message: "Category not found" });
@@ -203,6 +209,25 @@ export const updateCategory = async (req, res) => {
         if (fs.existsSync(oldFilePath)) fs.unlinkSync(oldFilePath);
       }
       category.imageUrl = `/uploads/category/${file.filename}`;
+    }
+
+    if (bannerFile) {
+      if (category.bannerUrl && category.bannerUrl.startsWith("/uploads/category/")) {
+        const oldBannerPath = path.join(CATEGORY_DIR, path.basename(category.bannerUrl));
+        if (fs.existsSync(oldBannerPath)) fs.unlinkSync(oldBannerPath);
+      }
+      category.bannerUrl = `/uploads/category/${bannerFile.filename}`;
+    } else if (req.body.bannerUrl !== undefined) {
+      const nextBanner = req.body.bannerUrl.trim();
+      if (
+        !nextBanner &&
+        category.bannerUrl &&
+        category.bannerUrl.startsWith("/uploads/category/")
+      ) {
+        const oldBannerPath = path.join(CATEGORY_DIR, path.basename(category.bannerUrl));
+        if (fs.existsSync(oldBannerPath)) fs.unlinkSync(oldBannerPath);
+      }
+      category.bannerUrl = nextBanner || null;
     }
 
     if (name) {
@@ -255,6 +280,12 @@ export const deleteCategory = async (req, res) => {
       const filePath = path.join(CATEGORY_DIR, path.basename(category.imageUrl));
       if (fs.existsSync(filePath)) {
         fs.unlinkSync(filePath);
+      }
+    }
+    if (category.bannerUrl && category.bannerUrl.startsWith("/uploads/category/")) {
+      const bannerPath = path.join(CATEGORY_DIR, path.basename(category.bannerUrl));
+      if (fs.existsSync(bannerPath)) {
+        fs.unlinkSync(bannerPath);
       }
     }
 
