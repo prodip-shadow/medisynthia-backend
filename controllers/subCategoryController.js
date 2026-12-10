@@ -4,6 +4,7 @@ import { Products } from "../models/productModel.js";
 import fs from "fs";
 import path from "path";
 import { slugify } from "../utils/seoHelper.js";
+import { uploadFileAndCleanup, deleteFromCloudinary, cleanupLocalFile } from "../config/cloudinary.js";
 
 const CATEGORY_DIR = path.resolve("uploads/subCategory");
 
@@ -13,12 +14,13 @@ export const addSubCategory = async (req, res) => {
     const file = req.file;
 
     if (category && !mongoose.Types.ObjectId.isValid(category)) {
+      cleanupLocalFile(file);
       return res.status(400).json({ message: "Invalid category ID" });
     }
 
     let imageUrl = null;
     if (file) {
-      imageUrl = `/uploads/subCategory/${file.filename}`;
+      imageUrl = await uploadFileAndCleanup(file, "medisynthia/subCategory");
     }
 
     const generatedSlug = slug ? slugify(slug) : slugify(name);
@@ -190,28 +192,34 @@ export const updateSubCategory = async (req, res) => {
 
     const file = req.file;
     if (!mongoose.Types.ObjectId.isValid(id)) {
+      cleanupLocalFile(file);
       return res.status(400).json({ message: "Invalid subcategory ID" });
     }
 
     const subCategory = await SubCategory.findById(id);
     if (!subCategory) {
+      cleanupLocalFile(file);
       return res.status(404).json({ message: "Subcategory not found" });
     }
 
     if (category && !mongoose.Types.ObjectId.isValid(category)) {
+      cleanupLocalFile(file);
       return res.status(400).json({ message: "Invalid category ID" });
     }
 
     // Replace old image if a new one is uploaded
     if (file) {
-      if (subCategory.imageUrl) {
+      const oldImageUrl = subCategory.imageUrl;
+      subCategory.imageUrl = await uploadFileAndCleanup(file, "medisynthia/subCategory");
+      if (oldImageUrl && oldImageUrl.startsWith("/uploads/")) {
         const oldFilePath = path.join(
           CATEGORY_DIR,
-          path.basename(subCategory.imageUrl)
+          path.basename(oldImageUrl)
         );
         if (fs.existsSync(oldFilePath)) fs.unlinkSync(oldFilePath);
+      } else {
+        await deleteFromCloudinary(oldImageUrl);
       }
-      subCategory.imageUrl = `/uploads/subCategory/${file.filename}`;
     }
 
     if (name) {

@@ -8,6 +8,7 @@ import fs from "fs";
 import path from 'path';
 import { fileURLToPath } from "url";
 import { slugify, buildProductSeo } from "../utils/seoHelper.js";
+import { uploadFileAndCleanup, deleteFromCloudinary, cleanupLocalFile } from "../config/cloudinary.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -362,8 +363,8 @@ export const getProductBySlug = async (req, res) => {
 
 
 export const addProduct = async (req, res) => {
+  const file = req.file;
   try {
-    const file = req.file;
     if (!file) {
       return res.status(400).json({
         success: false,
@@ -371,13 +372,13 @@ export const addProduct = async (req, res) => {
       });
     }
 
-    const imageUrl = `/uploads/products/${file.filename}`;
     const data = req.body;
 
     const isCallForPrice = data.isCallForPrice === "true" || data.isCallForPrice === true;
 
     // Validate required fields
     if (!data.productName) {
+      cleanupLocalFile(file);
       return res.status(400).json({
         success: false,
         message: "Product name is required",
@@ -388,6 +389,7 @@ export const addProduct = async (req, res) => {
     let price = 0;
     if (!isCallForPrice) {
       if (data.productPrice === undefined || data.productPrice === null || data.productPrice === "") {
+        cleanupLocalFile(file);
         return res.status(400).json({
           success: false,
           message: "Product price is required when not marked as Call for Price",
@@ -395,6 +397,7 @@ export const addProduct = async (req, res) => {
       }
       price = Number(data.productPrice);
       if (isNaN(price) || price < 0) {
+        cleanupLocalFile(file);
         return res.status(400).json({
           success: false,
           message: "productPrice must be a non-negative number",
@@ -403,6 +406,8 @@ export const addProduct = async (req, res) => {
     } else if (data.productPrice !== undefined && data.productPrice !== null && data.productPrice !== "") {
       price = Number(data.productPrice) || 0;
     }
+
+    const imageUrl = await uploadFileAndCleanup(file, "medisynthia/products");
 
     // Parse and validate discountPercentage
     let discount = 0;
@@ -603,17 +608,18 @@ export const updateProduct = async (req, res) => {
       }
     }
 
-    // Handle image update
+    // Handle image update -> Upload to Cloudinary
     if (req.file) {
-      if (product.productImgUrl) {
-        const oldImagePath = path.join(__dirname, "..", product.productImgUrl);
+      const oldUrl = product.productImgUrl;
+      updatedFields.productImgUrl = await uploadFileAndCleanup(req.file, "medisynthia/products");
+      if (oldUrl && oldUrl.startsWith("/uploads/")) {
+        const oldImagePath = path.join(__dirname, "..", oldUrl);
         if (fs.existsSync(oldImagePath)) {
           fs.unlinkSync(oldImagePath);
         }
+      } else {
+        await deleteFromCloudinary(oldUrl);
       }
-
-      // Keep same folder structure as addProduct
-      updatedFields.productImgUrl = `/uploads/products/${req.file.filename}`;
     }
 
     // Record editor who updated the product (#16)

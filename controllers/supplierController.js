@@ -1,6 +1,7 @@
 import { Supplier } from "../models/supplierModel.js";
 import fs from "fs";
 import path from "path";
+import { uploadFileAndCleanup, deleteFromCloudinary, cleanupLocalFile } from "../config/cloudinary.js";
 
 const SUPPLIER_DIR = path.join(process.cwd(), "uploads/suppliers");
 
@@ -11,18 +12,22 @@ export const addSupplier = async (req, res) => {
     const file = req.file;
 
     if (!name) {
+      cleanupLocalFile(file);
       return res.status(400).json({ message: "Supplier name is required" });
     }
 
     const existing = await Supplier.findOne({ name });
     if (existing) {
+      cleanupLocalFile(file);
       return res.status(400).json({ message: "Supplier already exists" });
     }
+
+    const imageUrl = file ? await uploadFileAndCleanup(file, "medisynthia/suppliers") : null;
 
     const supplier = new Supplier({
       name,
       description,
-      imageUrl: file ? `/uploads/suppliers/${file.filename}` : null
+      imageUrl
     });
 
     await supplier.save();
@@ -112,6 +117,7 @@ export const updateSupplier = async (req, res) => {
 
     const supplier = await Supplier.findById(id);
     if (!supplier) {
+      cleanupLocalFile(file);
       return res.status(404).json({ message: "Supplier not found" });
     }
 
@@ -119,17 +125,20 @@ export const updateSupplier = async (req, res) => {
     if (name && name !== supplier.name) {
       const existingName = await Supplier.findOne({ name });
       if (existingName) {
+        cleanupLocalFile(file);
         return res.status(400).json({ message: "Supplier with this name already exists" });
       }
     }
 
     if (file) {
-      // Delete old image if exists
-      if (supplier.imageUrl) {
-        const oldFilePath = path.join(SUPPLIER_DIR, path.basename(supplier.imageUrl));
+      const oldUrl = supplier.imageUrl;
+      supplier.imageUrl = await uploadFileAndCleanup(file, "medisynthia/suppliers");
+      if (oldUrl && oldUrl.startsWith("/uploads/")) {
+        const oldFilePath = path.join(SUPPLIER_DIR, path.basename(oldUrl));
         if (fs.existsSync(oldFilePath)) fs.unlinkSync(oldFilePath);
+      } else {
+        await deleteFromCloudinary(oldUrl);
       }
-      supplier.imageUrl = `/uploads/suppliers/${file.filename}`;
     }
 
     if (name) supplier.name = name;

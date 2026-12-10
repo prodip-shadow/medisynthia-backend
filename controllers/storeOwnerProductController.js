@@ -6,6 +6,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { slugify, buildProductSeo } from "../utils/seoHelper.js";
 import { computeEffectivePrice } from "./productController.js";
+import { uploadFileAndCleanup, deleteFromCloudinary, cleanupLocalFile } from "../config/cloudinary.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -96,14 +97,9 @@ export const addStoreOwnerProduct = async (req, res) => {
 
     const file = req.file || (req.files && req.files[0]);
     const data = req.body || {};
-    let imageUrl = typeof data.productImgUrl === "string" ? data.productImgUrl : "";
-    if (file) {
-      imageUrl = `/uploads/products/${file.filename}`;
-    } else if (!imageUrl) {
-      imageUrl = "/uploads/products/default-medicine.png";
-    }
 
     if (!data.productName) {
+      cleanupLocalFile(file);
       return res.status(400).json({
         success: false,
         message: "Product name is required",
@@ -115,6 +111,7 @@ export const addStoreOwnerProduct = async (req, res) => {
     let price = 0;
     if (!isCallForPrice) {
       if (data.productPrice === undefined || data.productPrice === null || data.productPrice === "") {
+        cleanupLocalFile(file);
         return res.status(400).json({
           success: false,
           message: "Product price is required when not marked as Call for Price",
@@ -122,11 +119,19 @@ export const addStoreOwnerProduct = async (req, res) => {
       }
       price = Number(data.productPrice);
       if (isNaN(price) || price < 0) {
+        cleanupLocalFile(file);
         return res.status(400).json({
           success: false,
           message: "productPrice must be a non-negative number",
         });
       }
+    }
+
+    let imageUrl = typeof data.productImgUrl === "string" ? data.productImgUrl : "";
+    if (file) {
+      imageUrl = await uploadFileAndCleanup(file, "medisynthia/products");
+    } else if (!imageUrl) {
+      imageUrl = "/uploads/products/default-medicine.png";
     }
 
     let discount = 0;
@@ -284,11 +289,14 @@ export const updateStoreOwnerProduct = async (req, res) => {
     updatedFields.updatedBy = req.user?._id || undefined;
 
     if (req.file) {
-      if (product.productImgUrl) {
-        const oldPath = path.join(__dirname, "..", product.productImgUrl);
+      const oldUrl = product.productImgUrl;
+      updatedFields.productImgUrl = await uploadFileAndCleanup(req.file, "medisynthia/products");
+      if (oldUrl && oldUrl.startsWith("/uploads/")) {
+        const oldPath = path.join(__dirname, "..", oldUrl);
         if (fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
+      } else {
+        await deleteFromCloudinary(oldUrl);
       }
-      updatedFields.productImgUrl = `/uploads/products/${req.file.filename}`;
     }
 
     const updatedProduct = await Products.findByIdAndUpdate(id, { $set: updatedFields }, { new: true, runValidators: true })

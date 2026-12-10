@@ -4,6 +4,7 @@ import { Products } from "../models/productModel.js";
 import fs from "fs";
 import path from "path";
 import { slugify } from "../utils/seoHelper.js";
+import { uploadFileAndCleanup, deleteFromCloudinary, cleanupLocalFiles } from "../config/cloudinary.js";
 
 
 const CATEGORY_DIR = path.join(process.cwd(), "uploads/category");
@@ -16,24 +17,31 @@ export const addCategory = async (req, res) => {
 
     const file = req.files?.image?.[0] || req.file;
     const bannerFile = req.files?.banner?.[0];
-    const resolvedBannerUrl = bannerFile
-      ? `/uploads/category/${bannerFile.filename}`
-      : req.body.bannerUrl?.trim() || null;
 
     if (!name) {
+      cleanupLocalFiles([file, bannerFile]);
       return res.status(400).json({ message: "Category name is required" });
     }
 
     const existing = await Category.findOne({ name });
     if (existing) {
+      cleanupLocalFiles([file, bannerFile]);
       return res.status(400).json({ message: "Category already exists" });
     }
 
     if (isNaN(discountPercentage) || discountPercentage < 0 || discountPercentage > 100) {
+      cleanupLocalFiles([file, bannerFile]);
       return res.status(400).json({
         message: "discountPercentage must be between 0 and 100",
       });
     }
+
+    const resolvedImageUrl = file
+      ? await uploadFileAndCleanup(file, "medisynthia/category")
+      : null;
+    const resolvedBannerUrl = bannerFile
+      ? await uploadFileAndCleanup(bannerFile, "medisynthia/category")
+      : req.body.bannerUrl?.trim() || null;
 
     const generatedSlug = req.body.slug ? slugify(req.body.slug) : slugify(name);
 
@@ -41,7 +49,7 @@ export const addCategory = async (req, res) => {
       name,
       slug: generatedSlug,
       description,
-      imageUrl: file ? `/uploads/category/${file.filename}` : null,
+      imageUrl: resolvedImageUrl,
       bannerUrl: resolvedBannerUrl,
       discountPercentage,
     });
@@ -199,33 +207,39 @@ export const updateCategory = async (req, res) => {
     const bannerFile = req.files?.banner?.[0];
     const category = await Category.findById(id);
     if (!category) {
+      cleanupLocalFiles([file, bannerFile]);
       return res.status(404).json({ message: "Category not found" });
     }
 
     if (file) {
-      // delete old image if exists
-      if (category.imageUrl) {
-        const oldFilePath = path.join(CATEGORY_DIR, path.basename(category.imageUrl));
+      const oldImageUrl = category.imageUrl;
+      category.imageUrl = await uploadFileAndCleanup(file, "medisynthia/category");
+      if (oldImageUrl && oldImageUrl.startsWith("/uploads/category/")) {
+        const oldFilePath = path.join(CATEGORY_DIR, path.basename(oldImageUrl));
         if (fs.existsSync(oldFilePath)) fs.unlinkSync(oldFilePath);
+      } else {
+        await deleteFromCloudinary(oldImageUrl);
       }
-      category.imageUrl = `/uploads/category/${file.filename}`;
     }
 
     if (bannerFile) {
-      if (category.bannerUrl && category.bannerUrl.startsWith("/uploads/category/")) {
-        const oldBannerPath = path.join(CATEGORY_DIR, path.basename(category.bannerUrl));
+      const oldBannerUrl = category.bannerUrl;
+      category.bannerUrl = await uploadFileAndCleanup(bannerFile, "medisynthia/category");
+      if (oldBannerUrl && oldBannerUrl.startsWith("/uploads/category/")) {
+        const oldBannerPath = path.join(CATEGORY_DIR, path.basename(oldBannerUrl));
         if (fs.existsSync(oldBannerPath)) fs.unlinkSync(oldBannerPath);
+      } else {
+        await deleteFromCloudinary(oldBannerUrl);
       }
-      category.bannerUrl = `/uploads/category/${bannerFile.filename}`;
     } else if (req.body.bannerUrl !== undefined) {
       const nextBanner = req.body.bannerUrl.trim();
-      if (
-        !nextBanner &&
-        category.bannerUrl &&
-        category.bannerUrl.startsWith("/uploads/category/")
-      ) {
-        const oldBannerPath = path.join(CATEGORY_DIR, path.basename(category.bannerUrl));
-        if (fs.existsSync(oldBannerPath)) fs.unlinkSync(oldBannerPath);
+      if (!nextBanner && category.bannerUrl) {
+        if (category.bannerUrl.startsWith("/uploads/category/")) {
+          const oldBannerPath = path.join(CATEGORY_DIR, path.basename(category.bannerUrl));
+          if (fs.existsSync(oldBannerPath)) fs.unlinkSync(oldBannerPath);
+        } else {
+          await deleteFromCloudinary(category.bannerUrl);
+        }
       }
       category.bannerUrl = nextBanner || null;
     }

@@ -29,28 +29,21 @@ router.post("/", upload.single('file'), async (req, res) => {
       return res.status(400).json({ error: "Sender, receiver IDs and sender type are required" });
     }
 
-    if (!isCloudinaryConfigured()) {
+    let fileUrl = `/chat/${req.file.filename}`;
+    if (isCloudinaryConfigured()) {
+      // Upload file to Cloudinary and remove temporary local file
+      fileUrl = await uploadToCloudinary(req.file.path, "medisynthia/chat");
       if (req.file && fs.existsSync(req.file.path)) {
         fs.unlinkSync(req.file.path);
       }
-      return res.status(500).json({
-        success: false,
-        error: "Cloudinary is not configured. Please set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET in .env",
-      });
     }
 
-    // Upload file to Cloudinary and remove temporary local file
-    const cloudinaryUrl = await uploadToCloudinary(req.file.path, "medisynthia/chat");
-    if (req.file && fs.existsSync(req.file.path)) {
-      fs.unlinkSync(req.file.path);
-    }
-
-    // Save Cloudinary URL in database
+    // Save URL in database
     const chatMessage = new Chat({
       senderId,
       receiverId,
       message: message || '', // Optional text message with file
-      fileUrl: cloudinaryUrl,
+      fileUrl,
       fileName: req.file.originalname,
       fileSize: req.file.size,
       fileType: req.file.mimetype,

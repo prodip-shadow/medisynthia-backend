@@ -17,6 +17,7 @@ import {
 import { blacklistToken } from "../utils/tokenBlacklist.js";
 import { Retailer } from "../models/retailerModel.js";
 import { PendingRegistration } from "../models/pendingRegistrationModel.js";
+import { uploadFileAndCleanup, deleteFromCloudinary, cleanupLocalFile } from "../config/cloudinary.js";
 
 export const registerUser = async (req, res) => {
   try {
@@ -894,6 +895,7 @@ export const updateUserProfile = async (req, res) => {
 
     const user = await User.findById(userId);
     if (!user) {
+      cleanupLocalFile(file);
       return res.status(404).json({
         success: false,
         message: "User not found",
@@ -904,9 +906,11 @@ export const updateUserProfile = async (req, res) => {
     if (username) user.username = username;
     if (phone) user.phone = phone;
 
-    // Handle Profile Picture (#22)
+    // Handle Profile Picture (#22) -> Upload to Cloudinary
     if (file) {
-      user.photoURL = `/uploads/profiles/${file.filename}`;
+      const previousPhoto = user.photoURL;
+      user.photoURL = await uploadFileAndCleanup(file, "medisynthia/profiles");
+      await deleteFromCloudinary(previousPhoto);
     } else if (photoURL) {
       user.photoURL = photoURL;
     }

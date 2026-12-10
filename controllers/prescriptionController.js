@@ -1,6 +1,7 @@
 import { Prescription } from "../models/prescriptionModel.js";
 import fs from "fs";
 import path from "path";
+import { uploadFileAndCleanup, deleteFromCloudinary, cleanupLocalFile } from "../config/cloudinary.js";
 
 const UPLOADS_DIR = path.join(process.cwd(), "uploads");
 
@@ -22,6 +23,7 @@ export const uploadPrescription = async (req, res) => {
     const file = req.file;
 
     if (!data || !data.notes) {
+      cleanupLocalFile(file);
       return res.status(400).json({
         success: false,
         message: "Notes field is required!",
@@ -35,7 +37,7 @@ export const uploadPrescription = async (req, res) => {
       });
     }
 
-    const prescriptionUrl = `/uploads/prescriptions/${file.filename}`;
+    const prescriptionUrl = await uploadFileAndCleanup(file, "medisynthia/prescriptions");
 
     const prescription = await Prescription.create({
       userId,
@@ -63,17 +65,23 @@ export const updatePrescription = async (req, res) => {
 
     const prescription = await Prescription.findById(id);
     if (!prescription) {
+      cleanupLocalFile(file);
       return res.status(404).json({ success: false, message: "Prescription not found" });
     }
 
     // Delete old file if new one is uploaded
-    if (file && prescription.prescriptionUrl) {
-      const oldFileName = path.basename(prescription.prescriptionUrl);
-      const oldFilePath = path.join(PRESCRIPTION_DIR, oldFileName);
-      if (fs.existsSync(oldFilePath)) {
-        fs.unlinkSync(oldFilePath);
+    if (file) {
+      const oldUrl = prescription.prescriptionUrl;
+      prescription.prescriptionUrl = await uploadFileAndCleanup(file, "medisynthia/prescriptions");
+      if (oldUrl && oldUrl.startsWith("/uploads/")) {
+        const oldFileName = path.basename(oldUrl);
+        const oldFilePath = path.join(PRESCRIPTION_DIR, oldFileName);
+        if (fs.existsSync(oldFilePath)) {
+          fs.unlinkSync(oldFilePath);
+        }
+      } else {
+        await deleteFromCloudinary(oldUrl);
       }
-      prescription.prescriptionUrl = `/uploads/prescriptions/${file.filename}`;
     }
 
     if (data.notes) {

@@ -1,6 +1,7 @@
 import { BannerAdd } from "../models/bannerAddModel.js";
 import fs from "fs";
 import path from "path";
+import { uploadFileAndCleanup, deleteFromCloudinary, cleanupLocalFile } from "../config/cloudinary.js";
 
 export const setAdd = async (req, res) => {
   try {
@@ -16,6 +17,7 @@ export const setAdd = async (req, res) => {
 
     // Validate required fields
     if (!addId) {
+      cleanupLocalFile(file);
       return res.status(400).json({
         success: false,
         message: "Banner ID (addId) is required",
@@ -23,13 +25,14 @@ export const setAdd = async (req, res) => {
     }
 
     if (!addNumber) {
+      cleanupLocalFile(file);
       return res.status(400).json({
         success: false,
         message: "Banner number (addNumber) is required",
       });
     }
 
-    const imageUrl = `/uploads/carousel/${file.filename}`;
+    const imageUrl = await uploadFileAndCleanup(file, "medisynthia/carousel");
 
     const newAdd = await BannerAdd.create({
       addId,
@@ -98,6 +101,7 @@ export const updateAdd = async (req, res) => {
     // Find existing banner
     const existingAdd = await BannerAdd.findById(id);
     if (!existingAdd) {
+      cleanupLocalFile(file);
       return res.status(404).json({
         success: false,
         message: "Banner not found"
@@ -105,20 +109,20 @@ export const updateAdd = async (req, res) => {
     }
 
     if (file) {
-      // Delete old image if it exists
-      if (existingAdd.addImgUrl) {
+      const oldUrl = existingAdd.addImgUrl;
+      imageUrl = await uploadFileAndCleanup(file, "medisynthia/carousel");
+      if (oldUrl && oldUrl.startsWith("/uploads/")) {
         try {
-          // Extract filename from URL path (remove leading /)
-          const oldImagePath = path.join(process.cwd(), existingAdd.addImgUrl);
+          const oldImagePath = path.join(process.cwd(), oldUrl);
           if (fs.existsSync(oldImagePath)) {
             fs.unlinkSync(oldImagePath);
           }
         } catch (err) {
           console.error("Error deleting old image:", err);
-          // Don't fail the update if old image deletion fails
         }
+      } else {
+        await deleteFromCloudinary(oldUrl);
       }
-      imageUrl = `/uploads/carousel/${file.filename}`;
     }
 
     const { addId, addDescription, addNumber, activeStatus } = req.body;
