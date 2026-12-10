@@ -204,7 +204,7 @@ export const sslPaymentSuccess = async (req, res) => {
           title: 'Payment Received',
           message: `Order #${order.orderId} paid ৳${order.totalAmount} via SSLCommerz (${paymentData.card_type || 'Online'})`,
           type: 'payment_received',
-          link: `/admin/order/${order._id}`,
+          link: `/order/${order.orderId}`,
           metadata: { orderId: order.orderId, totalAmount: order.totalAmount },
         });
       } catch (nErr) {}

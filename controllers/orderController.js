@@ -329,7 +329,7 @@ export const createOrder = async (req, res) => {
         title: "New Order Received",
         message: `New Order #${order.orderId} placed for BDT ${finalTotalAmount}`,
         type: "new_order",
-        link: `/admin/order/${order._id}`,
+        link: `/order/${order.orderId}`,
         metadata: { orderId: order.orderId, totalAmount: finalTotalAmount }
       });
     } catch (notifErr) {
@@ -1481,7 +1481,7 @@ export const createGuestOrder = async (req, res) => {
         title: "New Guest Order Received",
         message: `New Guest Order #${order.orderId} placed by ${guestInfo.name} (${guestInfo.phone}) for BDT ${finalTotalAmount}`,
         type: "new_order",
-        link: `/admin/order/${order._id}`,
+        link: `/order/${order.orderId}`,
         metadata: { orderId: order.orderId, totalAmount: finalTotalAmount, isGuest: true },
       });
     } catch (notifErr) {
