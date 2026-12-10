@@ -55,24 +55,41 @@ export const initiateSslSession = async (order, customerOverride = {}) => {
   postData.append('ship_postcode', cusPostcode);
   postData.append('ship_country', cusCountry);
 
-  const response = await axios.post(`${baseUrl}/gwprocess/v4/api.php`, postData.toString(), {
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    timeout: 30000,
-  });
+  try {
+    const response = await axios.post(`${baseUrl}/gwprocess/v4/api.php`, postData.toString(), {
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      timeout: 20000,
+    });
 
-  const data = response.data;
-  if (data.status === 'SUCCESS' && data.GatewayPageURL) {
-    if (data.sessionkey) {
-      order.sslSessionKey = data.sessionkey;
-      await order.save();
+    const data = response.data;
+    if (data.status === 'SUCCESS' && data.GatewayPageURL) {
+      if (data.sessionkey) {
+        order.sslSessionKey = data.sessionkey;
+        await order.save();
+      }
+      return {
+        success: true,
+        gatewayUrl: data.GatewayPageURL,
+        sessionKey: data.sessionkey,
+      };
+    } else {
+      throw new Error(data.failedreason || 'Failed to initiate SSLCommerz payment session');
     }
-    return {
-      success: true,
-      gatewayUrl: data.GatewayPageURL,
-      sessionKey: data.sessionkey,
-    };
-  } else {
-    throw new Error(data.failedreason || 'Failed to initiate SSLCommerz payment session');
+  } catch (err) {
+    const networkErrorCodes = ['ECONNABORTED', 'ETIMEDOUT', 'ENOTFOUND', 'ECONNREFUSED', 'EAI_AGAIN', 'ENETUNREACH'];
+    const isNetworkOrTimeout = networkErrorCodes.includes(err?.code);
+    const isUpstream5xx = err?.response?.status >= 500;
+
+    if (isNetworkOrTimeout || isUpstream5xx) {
+      const gatewayErr = new Error(
+        'SSLCommerz server is currently down or unreachable. Please try again later or choose Cash on Delivery.'
+      );
+      gatewayErr.statusCode = 503;
+      gatewayErr.isGatewayDown = true;
+      throw gatewayErr;
+    }
+
+    throw err;
   }
 };
 
@@ -104,8 +121,9 @@ export const initOrderPayment = async (req, res) => {
     });
   } catch (error) {
     console.error('Error initiating order payment:', error);
-    return res.status(500).json({
+    return res.status(error.statusCode || 500).json({
       success: false,
+      gatewayDown: Boolean(error.isGatewayDown),
       message: error.message || 'Failed to initialize payment gateway',
     });
   }

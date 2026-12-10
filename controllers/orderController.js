@@ -270,13 +270,39 @@ export const createOrder = async (req, res) => {
       }
     }
 
+    let paymentUrl = null;
+    if (paymentMethod === 'sslcommerz') {
+      try {
+        const sslRes = await initiateSslSession(order, {
+          name: req.user.name,
+          email: req.user.email,
+          phone: req.user.phone
+        });
+        paymentUrl = sslRes.gatewayUrl;
+      } catch (sslErr) {
+        console.error("SSLCommerz initiation error:", sslErr);
+        // Roll back the created order so the user's cart stays intact and can be retried
+        try {
+          await Order.findByIdAndDelete(order._id);
+        } catch (rollbackErr) {
+          console.error("Failed to rollback order after SSLCommerz error:", rollbackErr.message);
+        }
+        return res.status(sslErr.statusCode || 500).json({
+          success: false,
+          gatewayDown: Boolean(sslErr.isGatewayDown),
+          message: sslErr.isGatewayDown
+            ? sslErr.message
+            : `Failed to initialize SSLCommerz gateway: ${sslErr.message}`
+        });
+      }
+    }
+
     /* ======================================================
        3️⃣ REMOVE ONLY CHECKED-OUT ITEMS
     ====================================================== */
-    // After creating the order, remove items from cart
+    // Remove items from cart only after order & payment session succeed
     try {
       if (checkoutItems.length > 0) {
-        // Remove the checked-out items from cart
         const checkedOutIds = checkoutItems.map(item => item._id.toString());
         cart.items = cart.items.filter(
           item => !checkedOutIds.includes(item._id.toString())
@@ -308,24 +334,6 @@ export const createOrder = async (req, res) => {
       });
     } catch (notifErr) {
       console.error("Live notification error on order creation:", notifErr);
-    }
-
-    let paymentUrl = null;
-    if (paymentMethod === 'sslcommerz') {
-      try {
-        const sslRes = await initiateSslSession(order, {
-          name: req.user.name,
-          email: req.user.email,
-          phone: req.user.phone
-        });
-        paymentUrl = sslRes.gatewayUrl;
-      } catch (sslErr) {
-        console.error("SSLCommerz initiation error:", sslErr);
-        return res.status(500).json({
-          success: false,
-          message: `Failed to initialize SSLCommerz gateway: ${sslErr.message}`
-        });
-      }
     }
 
     return res.status(201).json({
@@ -1444,6 +1452,28 @@ export const createGuestOrder = async (req, res) => {
       }
     }
 
+    let paymentUrl = null;
+    if (paymentMethod === 'sslcommerz') {
+      try {
+        const sslRes = await initiateSslSession(order, guestInfo);
+        paymentUrl = sslRes.gatewayUrl;
+      } catch (sslErr) {
+        console.error("SSLCommerz initiation error in guest order:", sslErr);
+        try {
+          await Order.findByIdAndDelete(order._id);
+        } catch (rollbackErr) {
+          console.error("Failed to rollback guest order after SSLCommerz error:", rollbackErr.message);
+        }
+        return res.status(sslErr.statusCode || 500).json({
+          success: false,
+          gatewayDown: Boolean(sslErr.isGatewayDown),
+          message: sslErr.isGatewayDown
+            ? sslErr.message
+            : `Failed to initialize SSLCommerz gateway: ${sslErr.message}`
+        });
+      }
+    }
+
     // Push notification to Admin for new guest order
     try {
       await broadcastLiveNotification({
@@ -1456,20 +1486,6 @@ export const createGuestOrder = async (req, res) => {
       });
     } catch (notifErr) {
       console.error("Live notification error on guest order creation:", notifErr);
-    }
-
-    let paymentUrl = null;
-    if (paymentMethod === 'sslcommerz') {
-      try {
-        const sslRes = await initiateSslSession(order, guestInfo);
-        paymentUrl = sslRes.gatewayUrl;
-      } catch (sslErr) {
-        console.error("SSLCommerz initiation error in guest order:", sslErr);
-        return res.status(500).json({
-          success: false,
-          message: `Failed to initialize SSLCommerz gateway: ${sslErr.message}`
-        });
-      }
     }
 
     return res.status(201).json({
