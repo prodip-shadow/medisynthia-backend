@@ -1,5 +1,6 @@
 import { Requisition } from '../models/requisitionModel.js';
 import { Retailer } from '../models/retailerModel.js';
+import { broadcastLiveNotification } from '../socketHandlers/chatHandler.js';
 import '../models/userModel.js';
 import '../models/adminModel.js';
 
@@ -62,6 +63,23 @@ export const createRequisition = async (req, res) => {
     const populated = await Requisition.findById(newRequisition._id)
       .populate('requestingStore', 'storeName ownerName phone storeAddress tradeLicenseNo drugLicenseNo sellerType')
       .populate('requestedBy', 'username email phone');
+
+    try {
+      await broadcastLiveNotification({
+        recipientRole: 'admin',
+        title: 'New Retailer Order / Requisition',
+        message: `New Requisition #${populated?.requisitionId || newRequisition.requisitionId} from ${retailer.storeName || 'Retailer'} (${validatedItems.length} item${validatedItems.length > 1 ? 's' : ''})`,
+        type: 'new_requisition',
+        link: '/requisitions',
+        metadata: {
+          requisitionId: newRequisition._id,
+          targetType: validTargetType,
+          storeName: retailer.storeName || '',
+        },
+      });
+    } catch (notifErr) {
+      console.error('Live notification error on requisition creation:', notifErr);
+    }
 
     return res.status(201).json({
       success: true,
