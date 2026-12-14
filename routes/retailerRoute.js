@@ -2,6 +2,7 @@ import express from 'express';
 import {
   applyForRetailer,
   getMyRetailerStatus,
+  getApprovedRetailersList,
   getAllSellersAdmin,
   verifySellerAdmin,
   rejectSellerAdmin,
@@ -14,6 +15,7 @@ const router = express.Router();
 // ================= USER / SELLER ROUTES =================
 router.post('/apply', userAuthentication, applyForRetailer);
 router.get('/my-status', userAuthentication, getMyRetailerStatus);
+router.get('/approved-stores', userAuthentication, getApprovedRetailersList);
 
 // ================= ADMIN VERIFICATION & HISTORY ROUTES =================
 router.get('/admin/all', adminAuthentication, getAllSellersAdmin);

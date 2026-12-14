@@ -95,15 +95,71 @@ export const getUnreadNotificationCount = async (req, res) => {
     }
 
     const unreadCount = await Notification.countDocuments(filter);
+    const byTypeRows = await Notification.aggregate([
+      { $match: filter },
+      { $group: { _id: "$type", count: { $sum: 1 } } },
+    ]);
+    const unreadByType = {};
+    for (const row of byTypeRows) {
+      if (row?._id) unreadByType[row._id] = row.count;
+    }
 
     res.status(200).json({
       success: true,
       unreadCount,
+      unreadByType,
     });
   } catch (error) {
     res.status(500).json({
       success: false,
       message: "Failed to fetch unread notification count",
+      error: error.message,
+    });
+  }
+};
+
+// Mark notifications as read by type (for clearing route-specific admin badges)
+export const markNotificationsReadByType = async (req, res) => {
+  try {
+    const userId = req.user?._id;
+    const userRole = req.user?.role || "user";
+    const { types } = req.body || {};
+
+    if (!Array.isArray(types) || types.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "types array is required",
+      });
+    }
+
+    const filter = {
+      isRead: false,
+      type: { $in: types },
+    };
+    const isAdminRole = userRole === "admin" || userRole === "super_admin";
+    if (isAdminRole) {
+      filter.$or = [
+        { recipient: userId },
+        { recipientRole: "admin" },
+        { recipientRole: "all" },
+      ];
+    } else {
+      filter.$or = [
+        { recipient: userId },
+        { recipientRole: "all" },
+      ];
+    }
+
+    await Notification.updateMany(filter, { $set: { isRead: true } });
+
+    return res.status(200).json({
+      success: true,
+      message: "Notifications marked as read by type",
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: "Failed to mark notifications by type",
       error: error.message,
     });
   }

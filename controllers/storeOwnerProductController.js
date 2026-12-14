@@ -4,9 +4,10 @@ import mongoose from "mongoose";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
-import { slugify, buildProductSeo } from "../utils/seoHelper.js";
+import { slugify, buildProductSeo, normalizeProductCanonicalPath } from "../utils/seoHelper.js";
 import { computeEffectivePrice } from "./productController.js";
 import { uploadFileAndCleanup, deleteFromCloudinary, cleanupLocalFile } from "../config/cloudinary.js";
+import { broadcastLiveNotification } from "../socketHandlers/chatHandler.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -157,8 +158,22 @@ export const addStoreOwnerProduct = async (req, res) => {
 
     const cleanObjectId = (val) => (val && mongoose.Types.ObjectId.isValid(val) ? val : undefined);
 
+    const autoSeo = buildProductSeo({
+      productName: data.productName.trim(),
+      productGeneric: data.productGenericName || data.productGeneric || "",
+      strength: data.strength || "",
+      productDescription: data.productDescription || "",
+      manufacturer: data.manufacturer || "",
+      dosageForm: data.dosageForm || "",
+      slug: finalSlug,
+      metaTitle: data.metaTitle?.trim(),
+      metaDescription: data.metaDescription?.trim(),
+      canonicalUrl: data.canonicalUrl?.trim(),
+    });
+
     const newProduct = await Products.create({
       storeOwner: retailerId,
+      approvalStatus: "pending",
       productName: data.productName.trim(),
       productGeneric: data.productGenericName || data.productGeneric || undefined,
       productSupplierName: data.productSupplierName || undefined,
@@ -173,9 +188,22 @@ export const addStoreOwnerProduct = async (req, res) => {
       productDescription: data.productDescription || undefined,
       sideEffect: data.sideEffect || undefined,
 
+      unitPrice: data.unitPrice !== undefined && data.unitPrice !== "" && !isNaN(Number(data.unitPrice)) ? Number(data.unitPrice) : null,
+      stripPrice: data.stripPrice !== undefined && data.stripPrice !== "" && !isNaN(Number(data.stripPrice)) ? Number(data.stripPrice) : null,
+      packPriceInfo: data.packPriceInfo?.trim() || "",
+      indications: data.indications?.trim() || "",
+      pharmacology: data.pharmacology?.trim() || "",
+      dosageAdministration: data.dosageAdministration?.trim() || "",
+      drugInteractions: data.drugInteractions?.trim() || "",
+      contraindications: data.contraindications?.trim() || "",
+      precautionsWarnings: data.precautionsWarnings?.trim() || "",
+      pregnancyLactation: data.pregnancyLactation?.trim() || "",
+      storageConditions: data.storageConditions?.trim() || "",
+
       productPrice: price,
       discountPercentage: discount,
-      isAvailable: data.isAvailable === "true" || data.isAvailable === true || data.isAvailable === undefined,
+      // Keep unavailable on public storefront until Admin approves
+      isAvailable: false,
 
       isCallForPrice,
       callForPriceHint: data.callForPriceHint?.trim() || undefined,
@@ -187,19 +215,38 @@ export const addStoreOwnerProduct = async (req, res) => {
       manufacturer: data.manufacturer?.trim() || "",
 
       slug: finalSlug,
-      metaTitle: data.metaTitle?.trim() || undefined,
-      metaDescription: data.metaDescription?.trim() || undefined,
+      metaTitle: autoSeo.metaTitle,
+      metaDescription: autoSeo.metaDescription,
+      keywords: autoSeo.keywords,
+      canonicalUrl: autoSeo.canonicalUrl,
 
       createdBy: req.user?._id || undefined,
       updatedBy: req.user?._id || undefined,
     });
+
+    try {
+      const retailerDoc = req.retailer || (await Retailer.findById(retailerId).select("storeName"));
+      await broadcastLiveNotification({
+        recipientRole: "admin",
+        title: "New Retailer Product Pending",
+        message: `${retailerDoc?.storeName || "A retailer"} submitted "${newProduct.productName}" for approval`,
+        type: "new_store_product",
+        link: "/store-products",
+        metadata: {
+          productId: newProduct._id,
+          storeName: retailerDoc?.storeName || "",
+        },
+      });
+    } catch (notifErr) {
+      console.error("Live notification error on store product submission:", notifErr);
+    }
 
     const priceInfo = computeEffectivePrice(newProduct);
     const seo = buildProductSeo(newProduct);
 
     return res.status(201).json({
       success: true,
-      message: "Product added to your store panel successfully",
+      message: "Product submitted for admin approval. It will appear in the store once approved.",
       newProduct: {
         ...newProduct.toObject(),
         priceInfo,
@@ -246,6 +293,17 @@ export const updateStoreOwnerProduct = async (req, res) => {
     if (data.strength !== undefined) updatedFields.strength = data.strength;
     if (data.dose !== undefined) updatedFields.dose = data.dose;
     if (data.sideEffect !== undefined) updatedFields.sideEffect = data.sideEffect;
+    if (data.unitPrice !== undefined) updatedFields.unitPrice = data.unitPrice === "" ? null : Number(data.unitPrice);
+    if (data.stripPrice !== undefined) updatedFields.stripPrice = data.stripPrice === "" ? null : Number(data.stripPrice);
+    if (data.packPriceInfo !== undefined) updatedFields.packPriceInfo = data.packPriceInfo.trim();
+    if (data.indications !== undefined) updatedFields.indications = data.indications.trim();
+    if (data.pharmacology !== undefined) updatedFields.pharmacology = data.pharmacology.trim();
+    if (data.dosageAdministration !== undefined) updatedFields.dosageAdministration = data.dosageAdministration.trim();
+    if (data.drugInteractions !== undefined) updatedFields.drugInteractions = data.drugInteractions.trim();
+    if (data.contraindications !== undefined) updatedFields.contraindications = data.contraindications.trim();
+    if (data.precautionsWarnings !== undefined) updatedFields.precautionsWarnings = data.precautionsWarnings.trim();
+    if (data.pregnancyLactation !== undefined) updatedFields.pregnancyLactation = data.pregnancyLactation.trim();
+    if (data.storageConditions !== undefined) updatedFields.storageConditions = data.storageConditions.trim();
     if (data.dosageForm !== undefined) updatedFields.dosageForm = data.dosageForm.trim();
     if (data.packSize !== undefined) updatedFields.packSize = data.packSize.trim();
     if (data.manufacturer !== undefined) updatedFields.manufacturer = data.manufacturer.trim();
@@ -284,6 +342,48 @@ export const updateStoreOwnerProduct = async (req, res) => {
 
     if (data.isAvailable !== undefined) {
       updatedFields.isAvailable = data.isAvailable === "true" || data.isAvailable === true;
+    }
+
+    // Dynamic SEO slug & canonicalUrl sync
+    if (data.slug) {
+      const baseSlug = slugify(data.slug);
+      if (baseSlug) {
+        let finalSlug = baseSlug;
+        let counter = 1;
+        while (await Products.findOne({ slug: finalSlug, _id: { $ne: id } })) {
+          finalSlug = `${baseSlug}-${counter}`;
+          counter++;
+        }
+        updatedFields.slug = finalSlug;
+      }
+    } else if (!product.slug && (data.productName || product.productName)) {
+      const baseSlug = slugify(data.productName || product.productName);
+      if (baseSlug) {
+        let finalSlug = baseSlug;
+        let counter = 1;
+        while (await Products.findOne({ slug: finalSlug, _id: { $ne: id } })) {
+          finalSlug = `${baseSlug}-${counter}`;
+          counter++;
+        }
+        updatedFields.slug = finalSlug;
+      }
+    }
+
+    const effectiveSlug = updatedFields.slug || product.slug || "";
+    if (data.metaTitle !== undefined) updatedFields.metaTitle = data.metaTitle.trim();
+    if (data.metaDescription !== undefined) updatedFields.metaDescription = data.metaDescription.trim();
+    if (data.canonicalUrl !== undefined) {
+      updatedFields.canonicalUrl = normalizeProductCanonicalPath(
+        data.canonicalUrl,
+        effectiveSlug,
+        id
+      );
+    } else if (
+      updatedFields.slug ||
+      !product.canonicalUrl ||
+      /^\/?products\//i.test(product.canonicalUrl.trim())
+    ) {
+      updatedFields.canonicalUrl = normalizeProductCanonicalPath("", effectiveSlug, id);
     }
 
     updatedFields.updatedBy = req.user?._id || undefined;
@@ -393,6 +493,149 @@ export const getStoreOwnerDashboardStats = async (req, res) => {
         callForPriceProducts,
         medicineProducts,
       },
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: error.message,
+    });
+  }
+};
+
+// 6. Admin: Get all retailer/store submitted products (filterable by pending/approved/rejected)
+export const getStoreProductsAdmin = async (req, res) => {
+  try {
+    const page = Math.max(1, parseInt(req.query.page) || 1);
+    const limit = Math.max(1, parseInt(req.query.limit) || 50);
+    const skip = (page - 1) * limit;
+    const { status, search } = req.query;
+
+    const filter = { storeOwner: { $ne: null } };
+    if (status && ["pending", "approved", "rejected"].includes(status)) {
+      filter.approvalStatus = status;
+    }
+    if (search && search.trim()) {
+      const regex = new RegExp(search.trim(), "i");
+      filter.$or = [
+        { productName: regex },
+        { productGeneric: regex },
+        { manufacturer: regex },
+      ];
+    }
+
+    const [products, total, pendingCount, approvedCount, rejectedCount] = await Promise.all([
+      Products.find(filter)
+        .populate("storeOwner", "storeName ownerName phone sellerType drugLicenseNo tradeLicenseNo storeAddress")
+        .populate("category", "name")
+        .populate("subCategory", "name")
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+      Products.countDocuments(filter),
+      Products.countDocuments({ storeOwner: { $ne: null }, approvalStatus: "pending" }),
+      Products.countDocuments({ storeOwner: { $ne: null }, approvalStatus: "approved" }),
+      Products.countDocuments({ storeOwner: { $ne: null }, approvalStatus: "rejected" }),
+    ]);
+
+    return res.status(200).json({
+      success: true,
+      products,
+      counts: {
+        pending: pendingCount,
+        approved: approvedCount,
+        rejected: rejectedCount,
+        total: pendingCount + approvedCount + rejectedCount,
+      },
+      pagination: {
+        total,
+        page,
+        limit,
+        totalPages: Math.ceil(total / limit) || 1,
+      },
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: error.message,
+    });
+  }
+};
+
+// 7. Admin: Bulk or single approve retailer products (makes them live on storefront)
+export const approveStoreProductsAdmin = async (req, res) => {
+  try {
+    const { productIds, approveAllPending } = req.body || {};
+
+    let filter = { storeOwner: { $ne: null } };
+    if (approveAllPending) {
+      filter.approvalStatus = "pending";
+    } else if (Array.isArray(productIds) && productIds.length > 0) {
+      const validIds = productIds.filter((id) => mongoose.Types.ObjectId.isValid(id));
+      if (validIds.length === 0) {
+        return res.status(400).json({ success: false, message: "No valid product IDs provided" });
+      }
+      filter._id = { $in: validIds };
+    } else {
+      return res.status(400).json({
+        success: false,
+        message: "Provide productIds array or approveAllPending: true",
+      });
+    }
+
+    const result = await Products.updateMany(filter, {
+      $set: {
+        approvalStatus: "approved",
+        isAvailable: true,
+        rejectionReason: "",
+        approvedBy: req.admin || null,
+        approvedAt: new Date(),
+      },
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: `${result.modifiedCount} product(s) approved and published to storefront`,
+      modifiedCount: result.modifiedCount,
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: error.message,
+    });
+  }
+};
+
+// 8. Admin: Reject a retailer product
+export const rejectStoreProductAdmin = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { reason } = req.body || {};
+
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ success: false, message: "Invalid product ID" });
+    }
+
+    const updated = await Products.findOneAndUpdate(
+      { _id: id, storeOwner: { $ne: null } },
+      {
+        $set: {
+          approvalStatus: "rejected",
+          isAvailable: false,
+          rejectionReason: (reason || "").trim() || "Rejected by admin",
+        },
+      },
+      { new: true }
+    );
+
+    if (!updated) {
+      return res.status(404).json({ success: false, message: "Retailer product not found" });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Product rejected",
+      product: updated,
     });
   } catch (error) {
     return res.status(500).json({

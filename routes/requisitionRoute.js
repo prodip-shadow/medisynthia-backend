@@ -10,6 +10,7 @@ import {
   fulfillRequisitionByAdmin,
   updateRequisition,
   deleteRequisition,
+  respondToFulfillmentOffer,
 } from '../controllers/requisitionController.js';
 import { userAuthentication, adminAuthentication, userOrAdminAuthentication, isVerifiedSeller } from '../middleware/isAuthentication.js';
 
@@ -22,6 +23,7 @@ router.get('/my-requests', userAuthentication, getMyRequisitions);
 router.put('/:id', userOrAdminAuthentication, updateRequisition);
 router.delete('/:id', userOrAdminAuthentication, deleteRequisition);
 router.post('/fulfill/:id', userAuthentication, isVerifiedSeller, fulfillRequisition);
+router.patch('/:requisitionId/fulfillment/:fulfillmentId/respond', userAuthentication, isVerifiedSeller, respondToFulfillmentOffer);
 router.get('/challan/:challanNumber', userOrAdminAuthentication, getChallanDetails);
 router.patch('/challan/:challanNumber/status', userOrAdminAuthentication, updateChallanDeliveryStatus);
 

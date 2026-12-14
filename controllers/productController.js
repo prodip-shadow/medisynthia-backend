@@ -7,8 +7,13 @@ import mongoose from "mongoose";
 import fs from "fs";
 import path from 'path';
 import { fileURLToPath } from "url";
-import { slugify, buildProductSeo } from "../utils/seoHelper.js";
+import { slugify, buildProductSeo, normalizeProductCanonicalPath } from "../utils/seoHelper.js";
 import { uploadFileAndCleanup, deleteFromCloudinary, cleanupLocalFile } from "../config/cloudinary.js";
+import {
+  rankProductsBySmartSearch,
+  rankCategoriesBySmartSearch,
+  normalizeSearchText,
+} from "../utils/smartSearchHelper.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -103,8 +108,10 @@ export const getProduct = async (req, res) => {
 
     const skip = (page - 1) * limit;
 
-    // Build filter object
-    const filter = {};
+    // Build filter object (hide pending/rejected retailer products from public storefront)
+    const filter = {
+      approvalStatus: { $nin: ['pending', 'rejected'] },
+    };
     if (category) {
       if (mongoose.Types.ObjectId.isValid(category)) {
         filter.category = category;
@@ -159,7 +166,7 @@ export const getProduct = async (req, res) => {
       filter._id = { $ne: new mongoose.Types.ObjectId(exclude) };
     }
 
-    const products = await Products.find(filter)
+    let products = await Products.find(filter)
       .skip(skip)
       .limit(limit)
       .populate('category')
@@ -169,7 +176,29 @@ export const getProduct = async (req, res) => {
       .populate('updatedBy', 'username')
       .populate('storeOwner', 'shopName ownerName')
       .sort({ createdAt: -1 });
-    const total = await Products.countDocuments(filter);
+    let total = await Products.countDocuments(filter);
+    let fuzzyMatched = false;
+
+    // Smart fuzzy fallback when exact/regex search yields no results (e.g., typos like "paracitomal")
+    if (search && total === 0) {
+      const baseFilter = { ...filter };
+      delete baseFilter.$or;
+
+      const candidates = await Products.find(baseFilter)
+        .populate('category')
+        .populate('subCategory')
+        .populate('productGeneric')
+        .populate('createdBy', 'username')
+        .populate('updatedBy', 'username')
+        .populate('storeOwner', 'shopName ownerName')
+        .limit(500)
+        .sort({ createdAt: -1 });
+
+      const ranked = rankProductsBySmartSearch(candidates, search);
+      total = ranked.length;
+      products = ranked.slice(skip, skip + limit).map((entry) => entry.product);
+      fuzzyMatched = total > 0;
+    }
 
     await populateCreators(products);
 
@@ -180,6 +209,7 @@ export const getProduct = async (req, res) => {
         limit,
         totalProducts: 0,
         totalPages: 0,
+        fuzzyMatched: false,
         products: []
       });
     }
@@ -210,6 +240,7 @@ export const getProduct = async (req, res) => {
       limit,
       totalProducts: total,
       totalPages: Math.ceil(total / limit),
+      fuzzyMatched,
       products: productsWithDetails
     });
   } catch (error) {
@@ -230,14 +261,26 @@ export const getProductById = async (req, res) => {
       });
     }
 
-    const product = await Products.findById(id)
-      .populate("category")
-      .populate("subCategory")
-      .populate("supplier")
-      .populate("productGeneric")
-      .populate("createdBy", "username email phone")
-      .populate("updatedBy", "username email phone")
-      .populate("storeOwner", "shopName ownerName phone");
+    let product = null;
+    if (mongoose.Types.ObjectId.isValid(id)) {
+      product = await Products.findById(id)
+        .populate("category")
+        .populate("subCategory")
+        .populate("supplier")
+        .populate("productGeneric")
+        .populate("createdBy", "username email phone")
+        .populate("updatedBy", "username email phone")
+        .populate("storeOwner", "shopName ownerName phone");
+    } else {
+      product = await Products.findOne({ slug: id.toLowerCase() })
+        .populate("category")
+        .populate("subCategory")
+        .populate("supplier")
+        .populate("productGeneric")
+        .populate("createdBy", "username email phone")
+        .populate("updatedBy", "username email phone")
+        .populate("storeOwner", "shopName ownerName phone");
+    }
 
     if (!product) {
       return res.status(404).json({
@@ -248,7 +291,7 @@ export const getProductById = async (req, res) => {
 
     await populateCreators(product);
 
-    // Auto-populate slug for existing products if not present
+    // Auto-populate slug & canonicalUrl for existing products if missing
     if (product && !product.slug && product.productName) {
       try {
         let baseSlug = slugify(product.productName);
@@ -260,6 +303,7 @@ export const getProductById = async (req, res) => {
             counter++;
           }
           product.slug = finalSlug;
+          product.canonicalUrl = normalizeProductCanonicalPath(product.canonicalUrl, finalSlug, product._id);
           await product.save();
         }
       } catch (slugSaveErr) {
@@ -296,11 +340,16 @@ export const getProductBySlug = async (req, res) => {
       });
     }
 
-    let product = await Products.findOne({ slug })
+    const normalizedSlug = slug.trim().toLowerCase();
+
+    let product = await Products.findOne({ slug: normalizedSlug })
       .populate("category")
       .populate("subCategory")
       .populate("supplier")
-      .populate("productGeneric");
+      .populate("productGeneric")
+      .populate("createdBy", "username email phone")
+      .populate("updatedBy", "username email phone")
+      .populate("storeOwner", "shopName ownerName phone");
 
     // Fallback 1: Check if slug is a valid MongoDB ObjectId (for backwards compatibility)
     if (!product && mongoose.Types.ObjectId.isValid(slug)) {
@@ -308,7 +357,29 @@ export const getProductBySlug = async (req, res) => {
         .populate("category")
         .populate("subCategory")
         .populate("supplier")
-        .populate("productGeneric");
+        .populate("productGeneric")
+        .populate("createdBy", "username email phone")
+        .populate("updatedBy", "username email phone")
+        .populate("storeOwner", "shopName ownerName phone");
+
+      if (product && !product.slug && product.productName) {
+        try {
+          let baseSlug = slugify(product.productName);
+          if (baseSlug) {
+            let finalSlug = baseSlug;
+            let counter = 1;
+            while (await Products.findOne({ slug: finalSlug, _id: { $ne: product._id } })) {
+              finalSlug = `${baseSlug}-${counter}`;
+              counter++;
+            }
+            product.slug = finalSlug;
+            product.canonicalUrl = normalizeProductCanonicalPath(product.canonicalUrl, finalSlug, product._id);
+            await product.save();
+          }
+        } catch (slugSaveErr) {
+          console.error("Warning: Auto-populating slug error:", slugSaveErr.message);
+        }
+      }
     }
 
     // Fallback 2: Support existing products that don't have a persisted slug yet
@@ -319,14 +390,18 @@ export const getProductBySlug = async (req, res) => {
         .populate("category")
         .populate("subCategory")
         .populate("supplier")
-        .populate("productGeneric");
+        .populate("productGeneric")
+        .populate("createdBy", "username email phone")
+        .populate("updatedBy", "username email phone")
+        .populate("storeOwner", "shopName ownerName phone");
 
-      const match = unsluggedProducts.find(p => slugify(p.productName) === slug);
+      const match = unsluggedProducts.find(p => slugify(p.productName) === normalizedSlug);
       if (match) {
         product = match;
-        // Lazily persist the slug for future direct lookups
+        // Lazily persist the slug & canonicalUrl for future direct lookups
         try {
-          product.slug = slug;
+          product.slug = normalizedSlug;
+          product.canonicalUrl = normalizeProductCanonicalPath(product.canonicalUrl, normalizedSlug, product._id);
           await product.save();
         } catch (saveErr) {
           console.error("Warning: Error auto-saving slug for existing product:", saveErr.message);
@@ -340,6 +415,8 @@ export const getProductBySlug = async (req, res) => {
         message: "Product not found"
       });
     }
+
+    await populateCreators(product);
 
     const priceInfo = computeEffectivePrice(product);
     const seo = buildProductSeo(product);
@@ -447,6 +524,20 @@ export const addProduct = async (req, res) => {
       return mongoose.Types.ObjectId.isValid(val) ? val : undefined;
     };
 
+    const autoSeo = buildProductSeo({
+      productName: data.productName.trim(),
+      productGeneric: data.productGenericName || "",
+      strength: data.strength || "",
+      productDescription: data.productDescription || "",
+      manufacturer: data.manufacturer || "",
+      dosageForm: data.dosageForm || "",
+      slug: finalSlug,
+      metaTitle: data.metaTitle?.trim(),
+      metaDescription: data.metaDescription?.trim(),
+      keywords: keywordsArr,
+      canonicalUrl: data.canonicalUrl?.trim(),
+    });
+
     const newProduct = await Products.create({
       productId: data.productId || undefined,
       productName: data.productName.trim(),
@@ -464,6 +555,23 @@ export const addProduct = async (req, res) => {
       productDescription: data.productDescription || undefined,
       sideEffect: data.sideEffect || undefined,
 
+      unitPrice: data.unitPrice !== undefined && data.unitPrice !== "" && !isNaN(Number(data.unitPrice)) ? Number(data.unitPrice) : null,
+      stripPrice: data.stripPrice !== undefined && data.stripPrice !== "" && !isNaN(Number(data.stripPrice)) ? Number(data.stripPrice) : null,
+      packPriceInfo: data.packPriceInfo?.trim() || "",
+      indications: data.indications?.trim() || "",
+      pharmacology: data.pharmacology?.trim() || "",
+      dosageAdministration: data.dosageAdministration?.trim() || "",
+      drugInteractions: data.drugInteractions?.trim() || "",
+      contraindications: data.contraindications?.trim() || "",
+      precautionsWarnings: data.precautionsWarnings?.trim() || "",
+      pregnancyLactation: data.pregnancyLactation?.trim() || "",
+      storageConditions: data.storageConditions?.trim() || "",
+      dosageForm: data.dosageForm?.trim() || "",
+      packSize: data.packSize?.trim() || "",
+      manufacturer: data.manufacturer?.trim() || "",
+      isMedicine: data.isMedicine === "true" || data.isMedicine === true,
+      prescriptionRequired: data.prescriptionRequired === "true" || data.prescriptionRequired === true,
+
       productPrice: price,
       discountPercentage: discount,
       isAvailable: data.isAvailable === "true" || data.isAvailable === true,
@@ -472,12 +580,12 @@ export const addProduct = async (req, res) => {
       isCallForPrice,
       callForPriceHint: data.callForPriceHint?.trim() || undefined,
 
-      // Dynamic SEO fields
+      // Auto-generated & persisted SEO fields
       slug: finalSlug,
-      metaTitle: data.metaTitle?.trim() || undefined,
-      metaDescription: data.metaDescription?.trim() || undefined,
-      keywords: keywordsArr.length > 0 ? keywordsArr : undefined,
-      canonicalUrl: data.canonicalUrl?.trim() || undefined,
+      metaTitle: autoSeo.metaTitle,
+      metaDescription: autoSeo.metaDescription,
+      keywords: autoSeo.keywords,
+      canonicalUrl: autoSeo.canonicalUrl,
 
       // Editor tracking (#16)
       createdBy: req.admin || undefined,
@@ -551,6 +659,23 @@ export const updateProduct = async (req, res) => {
       productDescription: data.productDescription || undefined,
       sideEffect: data.sideEffect || undefined,
 
+      unitPrice: data.unitPrice !== undefined ? (data.unitPrice === "" ? null : Number(data.unitPrice)) : undefined,
+      stripPrice: data.stripPrice !== undefined ? (data.stripPrice === "" ? null : Number(data.stripPrice)) : undefined,
+      packPriceInfo: data.packPriceInfo !== undefined ? data.packPriceInfo.trim() : undefined,
+      indications: data.indications !== undefined ? data.indications.trim() : undefined,
+      pharmacology: data.pharmacology !== undefined ? data.pharmacology.trim() : undefined,
+      dosageAdministration: data.dosageAdministration !== undefined ? data.dosageAdministration.trim() : undefined,
+      drugInteractions: data.drugInteractions !== undefined ? data.drugInteractions.trim() : undefined,
+      contraindications: data.contraindications !== undefined ? data.contraindications.trim() : undefined,
+      precautionsWarnings: data.precautionsWarnings !== undefined ? data.precautionsWarnings.trim() : undefined,
+      pregnancyLactation: data.pregnancyLactation !== undefined ? data.pregnancyLactation.trim() : undefined,
+      storageConditions: data.storageConditions !== undefined ? data.storageConditions.trim() : undefined,
+      dosageForm: data.dosageForm !== undefined ? data.dosageForm.trim() : undefined,
+      packSize: data.packSize !== undefined ? data.packSize.trim() : undefined,
+      manufacturer: data.manufacturer !== undefined ? data.manufacturer.trim() : undefined,
+      isMedicine: data.isMedicine !== undefined ? (data.isMedicine === "true" || data.isMedicine === true) : undefined,
+      prescriptionRequired: data.prescriptionRequired !== undefined ? (data.prescriptionRequired === "true" || data.prescriptionRequired === true) : undefined,
+
       isAvailable: data.isAvailable !== undefined ? (data.isAvailable === "true" || data.isAvailable === true) : undefined,
     };
 
@@ -588,18 +713,45 @@ export const updateProduct = async (req, res) => {
 
     // Dynamic SEO updates
     if (data.slug) {
-      let baseSlug = slugify(data.slug);
-      let finalSlug = baseSlug;
-      let counter = 1;
-      while (await Products.findOne({ slug: finalSlug, _id: { $ne: id } })) {
-        finalSlug = `${baseSlug}-${counter}`;
-        counter++;
+      const baseSlug = slugify(data.slug);
+      if (baseSlug) {
+        let finalSlug = baseSlug;
+        let counter = 1;
+        while (await Products.findOne({ slug: finalSlug, _id: { $ne: id } })) {
+          finalSlug = `${baseSlug}-${counter}`;
+          counter++;
+        }
+        updatedFields.slug = finalSlug;
       }
-      updatedFields.slug = finalSlug;
+    } else if (!product.slug && (data.productName || product.productName)) {
+      const baseSlug = slugify(data.productName || product.productName);
+      if (baseSlug) {
+        let finalSlug = baseSlug;
+        let counter = 1;
+        while (await Products.findOne({ slug: finalSlug, _id: { $ne: id } })) {
+          finalSlug = `${baseSlug}-${counter}`;
+          counter++;
+        }
+        updatedFields.slug = finalSlug;
+      }
     }
+
+    const effectiveSlug = updatedFields.slug || product.slug || "";
     if (data.metaTitle !== undefined) updatedFields.metaTitle = data.metaTitle.trim();
     if (data.metaDescription !== undefined) updatedFields.metaDescription = data.metaDescription.trim();
-    if (data.canonicalUrl !== undefined) updatedFields.canonicalUrl = data.canonicalUrl.trim();
+    if (data.canonicalUrl !== undefined) {
+      updatedFields.canonicalUrl = normalizeProductCanonicalPath(
+        data.canonicalUrl,
+        effectiveSlug,
+        id
+      );
+    } else if (
+      updatedFields.slug ||
+      !product.canonicalUrl ||
+      /^\/?products\//i.test(product.canonicalUrl.trim())
+    ) {
+      updatedFields.canonicalUrl = normalizeProductCanonicalPath("", effectiveSlug, id);
+    }
     if (data.keywords !== undefined) {
       if (Array.isArray(data.keywords)) {
         updatedFields.keywords = data.keywords.map(k => String(k).trim()).filter(Boolean);
@@ -892,6 +1044,91 @@ export const getProductDiscount = async (req, res) => {
   }
 };
 
+
+export const getSearchSuggestions = async (req, res) => {
+  try {
+    const q = (req.query.q || req.query.search || "").trim();
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 8, 1), 20);
+
+    if (!q) {
+      return res.status(200).json({
+        success: true,
+        query: "",
+        didYouMean: null,
+        categories: [],
+        suggestions: [],
+      });
+    }
+
+    const [products, categories] = await Promise.all([
+      Products.find({ approvalStatus: { $nin: ['pending', 'rejected'] } })
+        .select(
+          "productName productGeneric productImgUrl productPrice discountPercentage isCallForPrice isAvailable productSupplierName manufacturer keywords description slug canonicalUrl category subCategory createdAt"
+        )
+        .populate("category", "name slug")
+        .populate("subCategory", "name slug")
+        .lean(),
+      Category.find({}).select("name slug imageUrl").lean(),
+    ]);
+
+    const rankedProducts = rankProductsBySmartSearch(products, q);
+    const rankedCategories = rankCategoriesBySmartSearch(categories, q).slice(0, 4);
+
+    const topProducts = rankedProducts.slice(0, limit).map(({ product, score }) => {
+      const priceInfo = computeEffectivePrice(product);
+      const canonicalUrl = normalizeProductCanonicalPath(
+        product.canonicalUrl,
+        product.slug,
+        product._id
+      );
+      return {
+        _id: product._id,
+        productName: product.productName,
+        productGeneric: product.productGeneric || "",
+        productImgUrl: product.productImgUrl || "",
+        slug: product.slug || "",
+        canonicalUrl,
+        isCallForPrice: Boolean(product.isCallForPrice),
+        isAvailable: product.isAvailable !== false,
+        manufacturer: product.manufacturer || product.productSupplierName || "",
+        categoryName: product.category?.name || "",
+        priceInfo,
+        score,
+      };
+    });
+
+    const topEntry = rankedProducts[0];
+    const normalizedQuery = normalizeSearchText(q);
+    let didYouMean = null;
+    if (topEntry && topEntry.score < 85 && topEntry.matchedText) {
+      const normalizedMatch = normalizeSearchText(topEntry.matchedText);
+      if (normalizedMatch && normalizedMatch !== normalizedQuery) {
+        didYouMean = topEntry.matchedText;
+      }
+    }
+
+    return res.status(200).json({
+      success: true,
+      query: q,
+      didYouMean,
+      categories: rankedCategories.map(({ category }) => ({
+        _id: category._id,
+        name: category.name,
+        slug: category.slug,
+        imageUrl: category.imageUrl || null,
+      })),
+      suggestions: topProducts,
+    });
+  } catch (error) {
+    console.error("Error generating search suggestions:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to load search suggestions",
+      suggestions: [],
+      categories: [],
+    });
+  }
+};
 
 export const searchProducts = async (req, res) => {
   try {

@@ -61,6 +61,17 @@ const userSchema = new mongoose.Schema(
         savedAt: { type: Date, default: Date.now },
       },
     ],
+
+    // Personalized search & product preferences synced from browser cache
+    interests: {
+      searchHistory: [{ type: String }],
+      generics: [{ type: String }],
+      categoryIds: [{ type: String }],
+      subCategoryIds: [{ type: String }],
+      viewedProductIds: [{ type: String }],
+      cartProductIds: [{ type: String }],
+      updatedAt: { type: Date, default: null },
+    },
   },
   { timestamps: true },
 );

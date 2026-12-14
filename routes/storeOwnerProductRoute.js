@@ -5,13 +5,21 @@ import {
   updateStoreOwnerProduct,
   deleteStoreOwnerProduct,
   getStoreOwnerDashboardStats,
+  getStoreProductsAdmin,
+  approveStoreProductsAdmin,
+  rejectStoreProductAdmin,
 } from '../controllers/storeOwnerProductController.js';
-import { userAuthentication, isVerifiedSeller } from '../middleware/isAuthentication.js';
+import { userAuthentication, isVerifiedSeller, adminAuthentication } from '../middleware/isAuthentication.js';
 import { uploadProductImage } from '../config/multerConfig.js';
 
 const router = express.Router();
 
-// Apply authentication & verified seller middleware across all store owner product routes
+// ================= ADMIN APPROVAL ROUTES =================
+router.get('/admin/all', adminAuthentication, getStoreProductsAdmin);
+router.patch('/admin/approve', adminAuthentication, approveStoreProductsAdmin);
+router.patch('/admin/reject/:id', adminAuthentication, rejectStoreProductAdmin);
+
+// Apply authentication & verified seller middleware across store owner product routes
 router.use(userAuthentication, isVerifiedSeller);
 
 // ================= STORE OWNER PRODUCT MANAGEMENT ROUTES =================

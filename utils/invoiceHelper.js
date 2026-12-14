@@ -124,7 +124,7 @@ export const generateInvoiceHtml = (order) => {
     </div>
 
     <div class="footer">
-      <p>Thank you for shopping with MediSynthia! For support or inquiries, please contact hotline: +8801XXXXXXXXX</p>
+      <p>Thank you for shopping with MediSynthia!</p>
       <p style="font-size: 11px;">This is a computer-generated invoice and does not require a physical signature.</p>
     </div>
   </div>

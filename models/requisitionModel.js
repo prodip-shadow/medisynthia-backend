@@ -105,8 +105,21 @@ const fulfillmentSchema = new mongoose.Schema({
   },
   deliveryStatus: {
     type: String,
-    enum: ['ready_for_pickup', 'dispatched', 'received'],
-    default: 'ready_for_pickup'
+    enum: ['pending_confirmation', 'confirmed', 'rejected', 'ready_for_pickup', 'dispatched', 'received'],
+    default: 'pending_confirmation'
+  },
+  confirmedAt: {
+    type: Date,
+    default: null
+  },
+  rejectedAt: {
+    type: Date,
+    default: null
+  },
+  rejectionReason: {
+    type: String,
+    default: '',
+    trim: true
   },
   notes: {
     type: String,
@@ -140,6 +153,11 @@ const requisitionSchema = new mongoose.Schema({
     type: String,
     enum: ['retailer', 'store_owner', 'all'],
     default: 'store_owner'
+  },
+  targetStore: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Retailer',
+    default: null
   },
   status: {
     type: String,

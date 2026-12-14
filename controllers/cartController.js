@@ -62,6 +62,23 @@ export const getCart = async (req, res) => {
       cart = await Cart.create({ userId, items: [], totalPrice: 0, totalItems: 0 });
     }
 
+    // Merge any duplicate items sharing the same productId
+    if (cart.items.length > 1) {
+      const mergedMap = new Map();
+      for (const item of cart.items) {
+        const pid = (item.productId?._id || item.productId || "").toString();
+        if (!pid) continue;
+        if (mergedMap.has(pid)) {
+          mergedMap.get(pid).quantity += Number(item.quantity) || 1;
+        } else {
+          mergedMap.set(pid, item);
+        }
+      }
+      if (mergedMap.size < cart.items.length) {
+        cart.items = Array.from(mergedMap.values());
+      }
+    }
+
     // refresh stored item prices using current product/category/subcategory discounts
     for (const item of cart.items) {
       if (item.productId && typeof item.productId === 'object') {
@@ -125,7 +142,9 @@ export const addToCart = async (req, res) => {
     let cart = await Cart.findOne({ userId });
     if (!cart) cart = new Cart({ userId, items: [], totalPrice: 0, totalItems: 0 });
 
-    const existingItemIndex = cart.items.findIndex(item => item.productId.toString() === productId);
+    const existingItemIndex = cart.items.findIndex(
+      (item) => (item.productId?._id || item.productId)?.toString() === String(productId)
+    );
 
     if (existingItemIndex !== -1) {
       cart.items[existingItemIndex].quantity += qty;

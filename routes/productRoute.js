@@ -8,6 +8,7 @@ import {
   deleteProduct,
   isAvailable,
   searchProducts,
+  getSearchSuggestions,
   updateProductDiscount,
   removeProductDiscount,
   getProductDiscount,
@@ -21,6 +22,7 @@ const router = express.Router();
 
 router.get('/getproduct', getProduct);
 router.get('/getall', getProduct);
+router.get('/suggestions', getSearchSuggestions);
 router.get('/getproduct-admin',adminAuthentication,getProduct);
 router.get('/search', searchProducts);
 router.get('/slug/:slug', getProductBySlug);

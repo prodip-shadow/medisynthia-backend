@@ -340,3 +340,29 @@ export const getRetailerHistoryAdmin = async (req, res) => {
   }
 };
 
+// Get list of approved retailer stores (excluding caller's own store) for targeted requisitions
+export const getApprovedRetailersList = async (req, res) => {
+  try {
+    const userId = req.user?._id;
+    const filter = { verificationStatus: 'approved' };
+    if (userId) {
+      filter.userId = { $ne: userId };
+    }
+
+    const retailers = await Retailer.find(filter)
+      .select('storeName ownerName sellerType storeAddress.city')
+      .sort({ storeName: 1 })
+      .lean();
+
+    return res.status(200).json({
+      success: true,
+      retailers,
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: error.message,
+    });
+  }
+};
+

@@ -2,6 +2,7 @@ import { Prescription } from "../models/prescriptionModel.js";
 import fs from "fs";
 import path from "path";
 import { uploadFileAndCleanup, deleteFromCloudinary, cleanupLocalFile } from "../config/cloudinary.js";
+import { broadcastLiveNotification } from "../socketHandlers/chatHandler.js";
 
 const UPLOADS_DIR = path.join(process.cwd(), "uploads");
 
@@ -44,6 +45,19 @@ export const uploadPrescription = async (req, res) => {
       notes: data.notes,
       prescriptionUrl,
     });
+
+    try {
+      await broadcastLiveNotification({
+        recipientRole: "admin",
+        title: "New Prescription Uploaded",
+        message: `A customer uploaded a new prescription for review`,
+        type: "new_prescription",
+        link: "/prescription-uploaded",
+        metadata: { prescriptionId: prescription._id },
+      });
+    } catch (notifErr) {
+      console.error("Live notification error on prescription upload:", notifErr);
+    }
 
     res.status(201).json({
       success: true,

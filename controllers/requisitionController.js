@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import { Requisition } from '../models/requisitionModel.js';
 import { Retailer } from '../models/retailerModel.js';
 import { broadcastLiveNotification } from '../socketHandlers/chatHandler.js';
@@ -10,7 +11,7 @@ import '../models/adminModel.js';
 export const createRequisition = async (req, res) => {
   try {
     const userId = req.user._id;
-    const { items, notes, targetType } = req.body;
+    const { items, notes, targetType, targetStore } = req.body;
     const validTargetType = ['retailer', 'store_owner', 'all'].includes(targetType)
       ? targetType
       : 'store_owner';
@@ -51,10 +52,44 @@ export const createRequisition = async (req, res) => {
       };
     });
 
+    let resolvedTargetStore = null;
+    if (validTargetType === 'retailer') {
+      if (!targetStore) {
+        return res.status(400).json({
+          success: false,
+          message: 'Please select a target retailer store',
+        });
+      }
+      if (!mongoose.Types.ObjectId.isValid(targetStore)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid target retailer ID',
+        });
+      }
+      if (targetStore.toString() === retailer._id.toString()) {
+        return res.status(400).json({
+          success: false,
+          message: 'You cannot send a requisition to your own store',
+        });
+      }
+      const targetRetailerDoc = await Retailer.findOne({
+        _id: targetStore,
+        verificationStatus: 'approved',
+      }).select('_id');
+      if (!targetRetailerDoc) {
+        return res.status(404).json({
+          success: false,
+          message: 'Selected target retailer not found or not verified',
+        });
+      }
+      resolvedTargetStore = targetRetailerDoc._id;
+    }
+
     const newRequisition = await Requisition.create({
       requestingStore: retailer._id,
       requestedBy: userId,
       targetType: validTargetType,
+      targetStore: resolvedTargetStore,
       items: validatedItems,
       notes: notes ? notes.trim() : '',
       status: 'open',
@@ -62,6 +97,7 @@ export const createRequisition = async (req, res) => {
 
     const populated = await Requisition.findById(newRequisition._id)
       .populate('requestingStore', 'storeName ownerName phone storeAddress tradeLicenseNo drugLicenseNo sellerType')
+      .populate('targetStore', 'storeName ownerName phone sellerType storeAddress')
       .populate('requestedBy', 'username email phone');
 
     try {
@@ -113,6 +149,11 @@ export const getOpenRequisitionsFeed = async (req, res) => {
     const filter = {};
     if (status) {
       filter.status = status;
+    } else if (retailer) {
+      filter.$or = [
+        { status: { $in: ['open', 'partially_fulfilled'] } },
+        { 'fulfillments.supplyingStore': retailer._id },
+      ];
     } else {
       filter.status = { $in: ['open', 'partially_fulfilled'] };
     }
@@ -144,6 +185,27 @@ export const getOpenRequisitionsFeed = async (req, res) => {
       });
     }
 
+    // Only show open/untargeted requisitions OR requisitions targeted specifically to this retailer
+    if (req.query.includeOwn !== 'true') {
+      filter.$and = filter.$and || [];
+      if (retailer) {
+        filter.$and.push({
+          $or: [
+            { targetStore: null },
+            { targetStore: { $exists: false } },
+            { targetStore: retailer._id },
+          ],
+        });
+      } else {
+        filter.$and.push({
+          $or: [
+            { targetStore: null },
+            { targetStore: { $exists: false } },
+          ],
+        });
+      }
+    }
+
     if (search) {
       filter.$and = filter.$and || [];
       filter.$and.push({
@@ -156,6 +218,7 @@ export const getOpenRequisitionsFeed = async (req, res) => {
 
     const requisitions = await Requisition.find(filter)
       .populate('requestingStore', 'storeName ownerName phone storeAddress tradeLicenseNo drugLicenseNo sellerType')
+      .populate('targetStore', 'storeName ownerName phone sellerType storeAddress')
       .populate('requestedBy', 'username email phone')
       .populate('fulfillments.supplyingStore', 'storeName ownerName phone storeAddress tradeLicenseNo drugLicenseNo sellerType')
       .populate('fulfillments.suppliedBy', 'username email phone')
@@ -264,6 +327,17 @@ export const fulfillRequisition = async (req, res) => {
       });
     }
 
+    // If targeted to a specific retailer, only that retailer can fulfill it
+    if (
+      requisition.targetStore &&
+      requisition.targetStore.toString() !== supplyingRetailer._id.toString()
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: 'This requisition is addressed to a different retailer store',
+      });
+    }
+
     if (requisition.status === 'fulfilled' || requisition.status === 'cancelled') {
       return res.status(400).json({
         success: false,
@@ -309,26 +383,43 @@ export const fulfillRequisition = async (req, res) => {
       items: formattedSuppliedItems,
       totalAmount: +totalFulfillmentAmount.toFixed(2),
       challanNumber,
-      deliveryStatus: 'ready_for_pickup',
+      deliveryStatus: 'pending_confirmation',
       notes: notes ? notes.trim() : '',
       createdAt: new Date(),
     };
 
     requisition.fulfillments.push(newFulfillment);
 
-    // Check if requisition is fully or partially fulfilled
+    // Recalculate requisition status (only confirmed/active fulfillments count toward fulfilled)
+    const activeFulfillments = requisition.fulfillments.filter((f) =>
+      ['confirmed', 'ready_for_pickup', 'dispatched', 'received'].includes(f.deliveryStatus)
+    );
     const totalRequiredCount = requisition.items.reduce((sum, item) => sum + item.quantityRequired, 0);
-    const totalSuppliedSoFar = requisition.fulfillments.reduce((sum, f) => {
+    const totalSuppliedSoFar = activeFulfillments.reduce((sum, f) => {
       return sum + f.items.reduce((fSum, item) => fSum + item.quantitySupplied, 0);
     }, 0);
 
-    if (totalSuppliedSoFar >= totalRequiredCount) {
+    if (activeFulfillments.length === 0) {
+      requisition.status = 'open';
+    } else if (totalSuppliedSoFar >= totalRequiredCount) {
       requisition.status = 'fulfilled';
     } else {
       requisition.status = 'partially_fulfilled';
     }
 
     await requisition.save();
+
+    if (requisition.requestedBy) {
+      await broadcastLiveNotification({
+        recipientId: requisition.requestedBy,
+        recipientRole: 'user',
+        title: 'New Supply Offer Received',
+        message: `${supplyingRetailer.storeName} sent offer #${challanNumber} for Requisition #${requisition.requisitionId}. Please confirm to proceed with dispatch.`,
+        type: 'order_update',
+        link: '/dashboard',
+        metadata: { requisitionId: requisition.requisitionId, challanNumber },
+      });
+    }
 
     // Fetch updated with full population for Challan preview
     const populated = await Requisition.findById(requisition._id)
@@ -342,7 +433,7 @@ export const fulfillRequisition = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message: `Challan #${challanNumber} generated successfully! Medicines confirmed.`,
+      message: `Offer #${challanNumber} sent to retailer for confirmation!`,
       challanNumber,
       fulfillment: createdFulfillment,
       supplyingStore: createdFulfillment?.supplyingStore,
@@ -453,14 +544,15 @@ export const updateChallanDeliveryStatus = async (req, res) => {
     const { challanNumber } = req.params;
     const { deliveryStatus } = req.body;
 
-    if (!['ready_for_pickup', 'dispatched', 'received'].includes(deliveryStatus)) {
+    if (!['pending_confirmation', 'confirmed', 'rejected', 'ready_for_pickup', 'dispatched', 'received'].includes(deliveryStatus)) {
       return res.status(400).json({
         success: false,
-        message: 'Invalid delivery status. Must be ready_for_pickup, dispatched, or received.',
+        message: 'Invalid delivery status.',
       });
     }
 
-    const requisition = await Requisition.findOne({ 'fulfillments.challanNumber': challanNumber });
+    const requisition = await Requisition.findOne({ 'fulfillments.challanNumber': challanNumber })
+      .populate('requestingStore', 'storeName');
     if (!requisition) {
       return res.status(404).json({
         success: false,
@@ -476,12 +568,59 @@ export const updateChallanDeliveryStatus = async (req, res) => {
       });
     }
 
+    if (
+      deliveryStatus === 'dispatched' &&
+      !['confirmed', 'ready_for_pickup'].includes(fulfillment.deliveryStatus)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Retailer must confirm this offer before medicines can be dispatched.',
+      });
+    }
+
     fulfillment.deliveryStatus = deliveryStatus;
+    if (deliveryStatus === 'confirmed') {
+      fulfillment.confirmedAt = new Date();
+    }
     if (deliveryStatus === 'received') {
       fulfillment.receivedAt = new Date();
     }
 
     await requisition.save();
+
+    if (deliveryStatus === 'dispatched' && requisition.requestedBy) {
+      await broadcastLiveNotification({
+        recipientId: requisition.requestedBy,
+        recipientRole: 'user',
+        title: 'Requisition Medicines Dispatched',
+        message: `Medicines for offer #${challanNumber} (${requisition.requisitionId}) have been dispatched!`,
+        type: 'order_update',
+        link: '/dashboard',
+        metadata: { requisitionId: requisition.requisitionId, challanNumber },
+      });
+    } else if (deliveryStatus === 'received') {
+      const storeLabel = requisition.requestingStore?.storeName || 'Retailer';
+      if (fulfillment.isPlatformFulfillment || fulfillment.suppliedByAdmin) {
+        await broadcastLiveNotification({
+          recipientRole: 'admin',
+          title: 'Requisition Medicines Received',
+          message: `${storeLabel} confirmed receipt of #${challanNumber} (${requisition.requisitionId}).`,
+          type: 'new_requisition',
+          link: '/requisitions',
+          metadata: { requisitionId: requisition.requisitionId, challanNumber },
+        });
+      } else if (fulfillment.suppliedBy) {
+        await broadcastLiveNotification({
+          recipientId: fulfillment.suppliedBy,
+          recipientRole: 'user',
+          title: 'Requisition Medicines Received',
+          message: `${storeLabel} confirmed receipt of #${challanNumber} (${requisition.requisitionId}).`,
+          type: 'order_update',
+          link: '/dashboard',
+          metadata: { requisitionId: requisition.requisitionId, challanNumber },
+        });
+      }
+    }
 
     return res.status(200).json({
       success: true,
@@ -518,6 +657,7 @@ export const getAllRequisitionsAdmin = async (req, res) => {
 
     const requisitions = await Requisition.find(filter)
       .populate('requestingStore', 'storeName ownerName phone storeAddress tradeLicenseNo drugLicenseNo sellerType')
+      .populate('targetStore', 'storeName ownerName phone sellerType storeAddress')
       .populate('requestedBy', 'username email phone')
       .populate('fulfillments.supplyingStore', 'storeName ownerName phone storeAddress tradeLicenseNo drugLicenseNo sellerType')
       .populate('fulfillments.suppliedBy', 'username email phone')
@@ -627,26 +767,43 @@ export const fulfillRequisitionByAdmin = async (req, res) => {
       items: formattedSuppliedItems,
       totalAmount: +totalFulfillmentAmount.toFixed(2),
       challanNumber,
-      deliveryStatus: 'ready_for_pickup',
-      notes: notes ? notes.trim() : (supplyingRetailer ? `Supplied via ${supplyingStoreName} (Admin assigned)` : 'Dispatched from MediSynthia Central Supply Depot'),
+      deliveryStatus: 'pending_confirmation',
+      notes: notes ? notes.trim() : '',
       createdAt: new Date(),
     };
 
     requisition.fulfillments.push(newFulfillment);
 
-    // Check if requisition is fully or partially fulfilled
+    // Recalculate requisition status (only confirmed/active fulfillments count)
+    const activeFulfillments = requisition.fulfillments.filter((f) =>
+      ['confirmed', 'ready_for_pickup', 'dispatched', 'received'].includes(f.deliveryStatus)
+    );
     const totalRequiredCount = requisition.items.reduce((sum, item) => sum + item.quantityRequired, 0);
-    const totalSuppliedSoFar = requisition.fulfillments.reduce((sum, f) => {
+    const totalSuppliedSoFar = activeFulfillments.reduce((sum, f) => {
       return sum + f.items.reduce((fSum, item) => fSum + item.quantitySupplied, 0);
     }, 0);
 
-    if (totalSuppliedSoFar >= totalRequiredCount) {
+    if (activeFulfillments.length === 0) {
+      requisition.status = 'open';
+    } else if (totalSuppliedSoFar >= totalRequiredCount) {
       requisition.status = 'fulfilled';
     } else {
       requisition.status = 'partially_fulfilled';
     }
 
     await requisition.save();
+
+    if (requisition.requestedBy) {
+      await broadcastLiveNotification({
+        recipientId: requisition.requestedBy,
+        recipientRole: 'user',
+        title: 'Admin Supply Offer Received',
+        message: `${supplyingStoreName} sent offer #${challanNumber} for Requisition #${requisition.requisitionId}. Please confirm to proceed with dispatch.`,
+        type: 'order_update',
+        link: '/dashboard',
+        metadata: { requisitionId: requisition.requisitionId, challanNumber },
+      });
+    }
 
     const populated = await Requisition.findById(requisition._id)
       .populate('requestingStore', 'storeName ownerName phone storeAddress tradeLicenseNo drugLicenseNo sellerType')
@@ -659,7 +816,7 @@ export const fulfillRequisitionByAdmin = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message: `Challan #${challanNumber} generated successfully! Medicines supplied to retailer.`,
+      message: `Offer #${challanNumber} sent to retailer for confirmation!`,
       challanNumber,
       fulfillment: createdFulfillment,
       supplyingStore: createdFulfillment?.supplyingStore || {
@@ -775,12 +932,17 @@ export const updateRequisition = async (req, res) => {
 
     // Re-evaluate status if fulfillments exist
     if (requisition.fulfillments && requisition.fulfillments.length > 0) {
+      const activeFulfillments = requisition.fulfillments.filter((f) =>
+        ['confirmed', 'ready_for_pickup', 'dispatched', 'received'].includes(f.deliveryStatus)
+      );
       const totalRequiredCount = requisition.items.reduce((sum, item) => sum + item.quantityRequired, 0);
-      const totalSuppliedSoFar = requisition.fulfillments.reduce((sum, f) => {
+      const totalSuppliedSoFar = activeFulfillments.reduce((sum, f) => {
         return sum + f.items.reduce((fSum, item) => fSum + item.quantitySupplied, 0);
       }, 0);
 
-      if (totalSuppliedSoFar >= totalRequiredCount) {
+      if (activeFulfillments.length === 0) {
+        requisition.status = 'open';
+      } else if (totalSuppliedSoFar >= totalRequiredCount) {
         requisition.status = 'fulfilled';
       } else {
         requisition.status = 'partially_fulfilled';
@@ -868,6 +1030,161 @@ export const deleteRequisition = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: 'Requisition deleted successfully',
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: error.message,
+    });
+  }
+};
+
+/**
+ * 11. Requesting Retailer confirms or rejects a supply offer before dispatch
+ */
+export const respondToFulfillmentOffer = async (req, res) => {
+  try {
+    const userId = req.user?._id;
+    const retailer = req.retailer || (userId ? await Retailer.findOne({ userId }) : null);
+    const { requisitionId, fulfillmentId } = req.params;
+    const { action, reason } = req.body;
+
+    if (!['confirm', 'reject'].includes(action)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Action must be either "confirm" or "reject".',
+      });
+    }
+
+    const requisition = await Requisition.findById(requisitionId)
+      .populate('requestingStore', 'storeName ownerName phone');
+
+    if (!requisition) {
+      return res.status(404).json({
+        success: false,
+        message: 'Requisition not found',
+      });
+    }
+
+    const isOwner =
+      (requisition.requestedBy && userId && requisition.requestedBy.toString() === userId.toString()) ||
+      (requisition.requestingStore && retailer && requisition.requestingStore._id.toString() === retailer._id.toString());
+
+    if (!isOwner) {
+      return res.status(403).json({
+        success: false,
+        message: 'Only the requesting retailer can confirm or decline this supply offer.',
+      });
+    }
+
+    const fulfillment = requisition.fulfillments.find(
+      (f) => f._id.toString() === fulfillmentId || f.fulfillmentId === fulfillmentId
+    );
+
+    if (!fulfillment) {
+      return res.status(404).json({
+        success: false,
+        message: 'Supply offer not found',
+      });
+    }
+
+    if (fulfillment.deliveryStatus !== 'pending_confirmation') {
+      return res.status(400).json({
+        success: false,
+        message: `This offer has already been ${fulfillment.deliveryStatus.replace(/_/g, ' ')}.`,
+      });
+    }
+
+    if (action === 'confirm') {
+      fulfillment.deliveryStatus = 'confirmed';
+      fulfillment.confirmedAt = new Date();
+    } else {
+      fulfillment.deliveryStatus = 'rejected';
+      fulfillment.rejectedAt = new Date();
+      fulfillment.rejectionReason = (reason || '').trim();
+    }
+
+    // Recalculate overall requisition status
+    const activeFulfillments = requisition.fulfillments.filter((f) =>
+      ['confirmed', 'ready_for_pickup', 'dispatched', 'received'].includes(f.deliveryStatus)
+    );
+    const totalRequiredCount = requisition.items.reduce((sum, item) => sum + item.quantityRequired, 0);
+    const totalSuppliedSoFar = activeFulfillments.reduce((sum, f) => {
+      return sum + f.items.reduce((fSum, item) => fSum + item.quantitySupplied, 0);
+    }, 0);
+
+    if (activeFulfillments.length === 0) {
+      requisition.status = 'open';
+    } else if (totalSuppliedSoFar >= totalRequiredCount) {
+      requisition.status = 'fulfilled';
+    } else {
+      requisition.status = 'partially_fulfilled';
+    }
+
+    await requisition.save();
+
+    const storeLabel = requisition.requestingStore?.storeName || 'Retailer';
+    const isAdminSupply = fulfillment.isPlatformFulfillment || Boolean(fulfillment.suppliedByAdmin);
+
+    if (action === 'confirm') {
+      if (isAdminSupply) {
+        await broadcastLiveNotification({
+          recipientRole: 'admin',
+          title: 'Requisition Offer Confirmed',
+          message: `${storeLabel} confirmed offer #${fulfillment.challanNumber} (${requisition.requisitionId}). Ready to dispatch!`,
+          type: 'new_requisition',
+          link: '/requisitions',
+          metadata: { requisitionId: requisition.requisitionId, challanNumber: fulfillment.challanNumber },
+        });
+      } else if (fulfillment.suppliedBy) {
+        await broadcastLiveNotification({
+          recipientId: fulfillment.suppliedBy,
+          recipientRole: 'user',
+          title: 'Supply Offer Confirmed',
+          message: `${storeLabel} confirmed your offer #${fulfillment.challanNumber} (${requisition.requisitionId}). Ready to send!`,
+          type: 'order_update',
+          link: '/dashboard',
+          metadata: { requisitionId: requisition.requisitionId, challanNumber: fulfillment.challanNumber },
+        });
+      }
+    } else {
+      if (isAdminSupply) {
+        await broadcastLiveNotification({
+          recipientRole: 'admin',
+          title: 'Requisition Offer Declined',
+          message: `${storeLabel} declined offer #${fulfillment.challanNumber} (${requisition.requisitionId}).`,
+          type: 'new_requisition',
+          link: '/requisitions',
+          metadata: { requisitionId: requisition.requisitionId, challanNumber: fulfillment.challanNumber },
+        });
+      } else if (fulfillment.suppliedBy) {
+        await broadcastLiveNotification({
+          recipientId: fulfillment.suppliedBy,
+          recipientRole: 'user',
+          title: 'Supply Offer Declined',
+          message: `${storeLabel} declined your offer #${fulfillment.challanNumber} (${requisition.requisitionId}).`,
+          type: 'order_update',
+          link: '/dashboard',
+          metadata: { requisitionId: requisition.requisitionId, challanNumber: fulfillment.challanNumber },
+        });
+      }
+    }
+
+    const populated = await Requisition.findById(requisition._id)
+      .populate('requestingStore', 'storeName ownerName phone storeAddress tradeLicenseNo drugLicenseNo sellerType')
+      .populate('targetStore', 'storeName ownerName phone sellerType storeAddress')
+      .populate('requestedBy', 'username email phone')
+      .populate('fulfillments.supplyingStore', 'storeName ownerName phone storeAddress tradeLicenseNo drugLicenseNo sellerType')
+      .populate('fulfillments.suppliedBy', 'username email phone')
+      .populate('fulfillments.suppliedByAdmin', 'username email phone role');
+
+    return res.status(200).json({
+      success: true,
+      message:
+        action === 'confirm'
+          ? `Offer #${fulfillment.challanNumber} confirmed! Supplier can now dispatch the medicines.`
+          : `Offer #${fulfillment.challanNumber} declined.`,
+      requisition: populated,
     });
   } catch (error) {
     return res.status(500).json({

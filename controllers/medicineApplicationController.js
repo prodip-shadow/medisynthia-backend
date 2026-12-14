@@ -1,5 +1,6 @@
 import { MedicineApplication } from '../models/medicineApplicationModel.js';
 import { Retailer } from '../models/retailerModel.js';
+import { broadcastLiveNotification } from '../socketHandlers/chatHandler.js';
 
 // Store owner submits a new medicine application
 export const submitMedicineApplication = async (req, res) => {
@@ -39,6 +40,19 @@ export const submitMedicineApplication = async (req, res) => {
       notes: notes ? notes.trim() : '',
       status: 'pending',
     });
+
+    try {
+      await broadcastLiveNotification({
+        recipientRole: 'admin',
+        title: 'New Medicine Application',
+        message: `${medicineName.trim()} submitted for admin review`,
+        type: 'new_medicine_application',
+        link: '/medicine-applications',
+        metadata: { applicationId: newApplication._id, medicineName: medicineName.trim() },
+      });
+    } catch (notifErr) {
+      console.error('Live notification error on medicine application:', notifErr);
+    }
 
     return res.status(201).json({
       success: true,

@@ -16,6 +16,19 @@ const productSchema = new mongoose.Schema({
   productDescription: { type: String },
   sideEffect: { type: String },
 
+  // Extended Pricing & Clinical Medicine Details (MedEx-style)
+  unitPrice: { type: Number, default: null },
+  stripPrice: { type: Number, default: null },
+  packPriceInfo: { type: String, trim: true, default: "" },
+  indications: { type: String, trim: true, default: "" },
+  pharmacology: { type: String, trim: true, default: "" },
+  dosageAdministration: { type: String, trim: true, default: "" },
+  drugInteractions: { type: String, trim: true, default: "" },
+  contraindications: { type: String, trim: true, default: "" },
+  precautionsWarnings: { type: String, trim: true, default: "" },
+  pregnancyLactation: { type: String, trim: true, default: "" },
+  storageConditions: { type: String, trim: true, default: "" },
+
   isAvailable: { type: Boolean, default: true },
   productPrice: { 
     type: Number, 
@@ -51,10 +64,29 @@ const productSchema = new mongoose.Schema({
   prescriptionRequired: { type: Boolean, default: false },
   manufacturer: { type: String, trim: true, default: "" },
 
-  // Store Owner product ownership (#15)
+  // Store Owner product ownership & admin approval (#15)
   storeOwner: {
     type: mongoose.Schema.Types.ObjectId,
     ref: "Retailer",
+    default: null,
+  },
+  approvalStatus: {
+    type: String,
+    enum: ["pending", "approved", "rejected"],
+    default: "approved",
+  },
+  rejectionReason: {
+    type: String,
+    trim: true,
+    default: "",
+  },
+  approvedBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "Admin",
+    default: null,
+  },
+  approvedAt: {
+    type: Date,
     default: null,
   },
 
