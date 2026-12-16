@@ -1,9 +1,10 @@
 import mongoose from 'mongoose';
+import bcrypt from 'bcryptjs';
 import { Requisition } from '../models/requisitionModel.js';
 import { Retailer } from '../models/retailerModel.js';
+import { Admin } from '../models/adminModel.js';
 import { broadcastLiveNotification } from '../socketHandlers/chatHandler.js';
 import '../models/userModel.js';
-import '../models/adminModel.js';
 
 /**
  * 1. Store Owner creates a new medicine requisition (চাহিদা তালিকা তৈরি)
@@ -106,11 +107,12 @@ export const createRequisition = async (req, res) => {
         title: 'New Retailer Order / Requisition',
         message: `New Requisition #${populated?.requisitionId || newRequisition.requisitionId} from ${retailer.storeName || 'Retailer'} (${validatedItems.length} item${validatedItems.length > 1 ? 's' : ''})`,
         type: 'new_requisition',
-        link: '/requisitions',
+        link: '/requisitions?tab=not_supplied',
         metadata: {
           requisitionId: newRequisition._id,
           targetType: validTargetType,
           storeName: retailer.storeName || '',
+          tab: 'not_supplied',
         },
       });
     } catch (notifErr) {
@@ -262,17 +264,81 @@ export const getMyRequisitions = async (req, res) => {
       });
     }
 
-    const requisitions = await Requisition.find({ requestingStore: retailer._id })
-      .populate('requestingStore', 'storeName ownerName phone storeAddress tradeLicenseNo drugLicenseNo sellerType')
-      .populate('requestedBy', 'username email phone')
-      .populate('fulfillments.supplyingStore', 'storeName ownerName phone storeAddress tradeLicenseNo drugLicenseNo sellerType')
-      .populate('fulfillments.suppliedBy', 'username email phone')
-      .populate('fulfillments.suppliedByAdmin', 'username email phone role')
-      .sort({ createdAt: -1 });
+    const { statusTab = 'all', targetType } = req.query;
+
+    const baseFilter = { requestingStore: retailer._id };
+    if (targetType === 'retailer') {
+      baseFilter.targetType = 'retailer';
+    } else if (targetType === 'store_owner') {
+      baseFilter.$or = [
+        { targetType: 'store_owner' },
+        { targetType: { $exists: false } },
+        { targetType: 'all' },
+      ];
+    }
+
+    const activeDeliveryStatuses = [
+      'pending_confirmation',
+      'confirmed',
+      'ready_for_pickup',
+      'dispatched',
+    ];
+
+    const statusConditions = {
+      pending: {
+        status: 'open',
+        'fulfillments.deliveryStatus': { $nin: [...activeDeliveryStatuses, 'received'] },
+      },
+      supplied: {
+        status: { $ne: 'cancelled' },
+        'fulfillments.deliveryStatus': { $in: activeDeliveryStatuses },
+      },
+      delivered: {
+        status: { $ne: 'cancelled' },
+        'fulfillments.deliveryStatus': 'received',
+        $nor: [{ 'fulfillments.deliveryStatus': { $in: activeDeliveryStatuses } }],
+      },
+      cancelled: {
+        status: 'cancelled',
+      },
+    };
+
+    const activeStatusTab = ['pending', 'supplied', 'delivered', 'cancelled'].includes(statusTab)
+      ? statusTab
+      : 'all';
+
+    const queryFilter =
+      activeStatusTab !== 'all'
+        ? { $and: [baseFilter, statusConditions[activeStatusTab]] }
+        : baseFilter;
+
+    const [requisitions, allCount, pendingCount, suppliedCount, deliveredCount, cancelledCount] =
+      await Promise.all([
+        Requisition.find(queryFilter)
+          .populate('requestingStore', 'storeName ownerName phone storeAddress tradeLicenseNo drugLicenseNo sellerType')
+          .populate('requestedBy', 'username email phone')
+          .populate('fulfillments.supplyingStore', 'storeName ownerName phone storeAddress tradeLicenseNo drugLicenseNo sellerType')
+          .populate('fulfillments.suppliedBy', 'username email phone')
+          .populate('fulfillments.suppliedByAdmin', 'username email phone role')
+          .sort({ createdAt: -1 }),
+        Requisition.countDocuments(baseFilter),
+        Requisition.countDocuments({ $and: [baseFilter, statusConditions.pending] }),
+        Requisition.countDocuments({ $and: [baseFilter, statusConditions.supplied] }),
+        Requisition.countDocuments({ $and: [baseFilter, statusConditions.delivered] }),
+        Requisition.countDocuments({ $and: [baseFilter, statusConditions.cancelled] }),
+      ]);
 
     return res.status(200).json({
       success: true,
       data: requisitions,
+      statusTab: activeStatusTab,
+      tabCounts: {
+        all: allCount,
+        pending: pendingCount,
+        supplied: suppliedCount,
+        delivered: deliveredCount,
+        cancelled: cancelledCount,
+      },
     });
   } catch (error) {
     return res.status(500).json({
@@ -542,7 +608,7 @@ export const getChallanDetails = async (req, res) => {
 export const updateChallanDeliveryStatus = async (req, res) => {
   try {
     const { challanNumber } = req.params;
-    const { deliveryStatus } = req.body;
+    const { deliveryStatus, password } = req.body;
 
     if (!['pending_confirmation', 'confirmed', 'rejected', 'ready_for_pickup', 'dispatched', 'received'].includes(deliveryStatus)) {
       return res.status(400).json({
@@ -569,13 +635,64 @@ export const updateChallanDeliveryStatus = async (req, res) => {
     }
 
     if (
-      deliveryStatus === 'dispatched' &&
-      !['confirmed', 'ready_for_pickup'].includes(fulfillment.deliveryStatus)
+      (deliveryStatus === 'dispatched' || deliveryStatus === 'received') &&
+      ['pending_confirmation', 'rejected'].includes(fulfillment.deliveryStatus)
     ) {
       return res.status(400).json({
         success: false,
-        message: 'Retailer must confirm this offer before medicines can be dispatched.',
+        message: 'Retailer must confirm this offer before medicines can be dispatched or marked delivered.',
       });
+    }
+
+    // Lock status change 5 minutes after delivery ('received'): only Super Admin with password can override
+    if (fulfillment.deliveryStatus === 'received' && deliveryStatus !== 'received') {
+      const FIVE_MINUTES_MS = 5 * 60 * 1000;
+      const deliveredAtMs = fulfillment.receivedAt
+        ? new Date(fulfillment.receivedAt).getTime()
+        : 0;
+      const isWithinFiveMinutes =
+        deliveredAtMs > 0 && Date.now() - deliveredAtMs <= FIVE_MINUTES_MS;
+
+      if (!isWithinFiveMinutes) {
+        if (!req.admin) {
+          return res.status(403).json({
+            success: false,
+            message: 'Delivery status is locked after 5 minutes. Only Super Admin can modify it.',
+          });
+        }
+
+        const requesterAdmin = await Admin.findById(req.admin);
+        const isSuperAdmin =
+          requesterAdmin &&
+          (requesterAdmin.role === 'super_admin' ||
+            requesterAdmin.email === process.env.SUPER_ADMIN_EMAIL);
+
+        if (!isSuperAdmin) {
+          return res.status(403).json({
+            success: false,
+            message: 'Delivery status is locked after 5 minutes. Only Super Admin can modify it.',
+          });
+        }
+
+        if (!password || !String(password).trim()) {
+          return res.status(400).json({
+            success: false,
+            requirePassword: true,
+            message: 'Please enter your Super Admin password to change status after 5 minutes.',
+          });
+        }
+
+        const isMatch = await bcrypt.compare(String(password), requesterAdmin.password);
+        if (!isMatch) {
+          return res.status(401).json({
+            success: false,
+            requirePassword: true,
+            message: 'Incorrect Super Admin password.',
+          });
+        }
+      }
+
+      fulfillment.receivedAt = null;
     }
 
     fulfillment.deliveryStatus = deliveryStatus;
@@ -600,14 +717,24 @@ export const updateChallanDeliveryStatus = async (req, res) => {
       });
     } else if (deliveryStatus === 'received') {
       const storeLabel = requisition.requestingStore?.storeName || 'Retailer';
-      if (fulfillment.isPlatformFulfillment || fulfillment.suppliedByAdmin) {
+      if (req.admin && requisition.requestedBy) {
+        await broadcastLiveNotification({
+          recipientId: requisition.requestedBy,
+          recipientRole: 'user',
+          title: 'Requisition Delivered',
+          message: `Offer #${challanNumber} (${requisition.requisitionId}) has been marked as Delivered.`,
+          type: 'order_update',
+          link: '/dashboard',
+          metadata: { requisitionId: requisition.requisitionId, challanNumber },
+        });
+      } else if (fulfillment.isPlatformFulfillment || fulfillment.suppliedByAdmin) {
         await broadcastLiveNotification({
           recipientRole: 'admin',
           title: 'Requisition Medicines Received',
           message: `${storeLabel} confirmed receipt of #${challanNumber} (${requisition.requisitionId}).`,
           type: 'new_requisition',
-          link: '/requisitions',
-          metadata: { requisitionId: requisition.requisitionId, challanNumber },
+          link: '/requisitions?tab=delivered',
+          metadata: { requisitionId: requisition.requisitionId, challanNumber, tab: 'delivered' },
         });
       } else if (fulfillment.suppliedBy) {
         await broadcastLiveNotification({
@@ -643,34 +770,74 @@ export const getAllRequisitionsAdmin = async (req, res) => {
     const page = parseInt(req.query.page) || 1;
     const limit = parseInt(req.query.limit) || 20;
     const skip = (page - 1) * limit;
-    const { status, search } = req.query;
+    const { status, search, tab } = req.query;
 
-    const filter = {};
-    if (status) filter.status = status;
+    const baseFilter = {};
+    if (status) baseFilter.status = status;
     if (search) {
-      filter.$or = [
+      baseFilter.$or = [
         { requisitionId: { $regex: search, $options: 'i' } },
         { 'items.medicineName': { $regex: search, $options: 'i' } },
         { 'fulfillments.challanNumber': { $regex: search, $options: 'i' } },
       ];
     }
 
-    const requisitions = await Requisition.find(filter)
-      .populate('requestingStore', 'storeName ownerName phone storeAddress tradeLicenseNo drugLicenseNo sellerType')
-      .populate('targetStore', 'storeName ownerName phone sellerType storeAddress')
-      .populate('requestedBy', 'username email phone')
-      .populate('fulfillments.supplyingStore', 'storeName ownerName phone storeAddress tradeLicenseNo drugLicenseNo sellerType')
-      .populate('fulfillments.suppliedBy', 'username email phone')
-      .populate('fulfillments.suppliedByAdmin', 'username email phone role')
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(limit);
+    const activeDeliveryStatuses = [
+      'pending_confirmation',
+      'confirmed',
+      'ready_for_pickup',
+      'dispatched',
+    ];
 
-    const total = await Requisition.countDocuments(filter);
+    const tabConditions = {
+      not_supplied: {
+        status: { $ne: 'cancelled' },
+        'fulfillments.deliveryStatus': { $nin: [...activeDeliveryStatuses, 'received'] },
+      },
+      supplied: {
+        'fulfillments.deliveryStatus': { $in: activeDeliveryStatuses },
+      },
+      delivered: {
+        'fulfillments.deliveryStatus': 'received',
+        $nor: [{ 'fulfillments.deliveryStatus': { $in: activeDeliveryStatuses } }],
+      },
+    };
+
+    const activeTab = ['not_supplied', 'supplied', 'delivered'].includes(tab) ? tab : 'all';
+    const queryFilter =
+      activeTab !== 'all'
+        ? { $and: [baseFilter, tabConditions[activeTab]] }
+        : baseFilter;
+
+    const [requisitions, total, allCount, notSuppliedCount, suppliedCount, deliveredCount] =
+      await Promise.all([
+        Requisition.find(queryFilter)
+          .populate('requestingStore', 'storeName ownerName phone storeAddress tradeLicenseNo drugLicenseNo sellerType')
+          .populate('targetStore', 'storeName ownerName phone sellerType storeAddress')
+          .populate('requestedBy', 'username email phone')
+          .populate('fulfillments.supplyingStore', 'storeName ownerName phone storeAddress tradeLicenseNo drugLicenseNo sellerType')
+          .populate('fulfillments.suppliedBy', 'username email phone')
+          .populate('fulfillments.suppliedByAdmin', 'username email phone role')
+          .sort({ createdAt: -1 })
+          .skip(skip)
+          .limit(limit),
+        Requisition.countDocuments(queryFilter),
+        Requisition.countDocuments(baseFilter),
+        Requisition.countDocuments({ $and: [baseFilter, tabConditions.not_supplied] }),
+        Requisition.countDocuments({ $and: [baseFilter, tabConditions.supplied] }),
+        Requisition.countDocuments({ $and: [baseFilter, tabConditions.delivered] }),
+      ]);
 
     return res.status(200).json({
       success: true,
       data: requisitions,
+      tab: activeTab,
+      tabCounts: {
+        all: allCount,
+        not_supplied: notSuppliedCount,
+        supplied: suppliedCount,
+        delivered: deliveredCount,
+      },
       pagination: {
         total,
         page,
@@ -1133,8 +1300,8 @@ export const respondToFulfillmentOffer = async (req, res) => {
           title: 'Requisition Offer Confirmed',
           message: `${storeLabel} confirmed offer #${fulfillment.challanNumber} (${requisition.requisitionId}). Ready to dispatch!`,
           type: 'new_requisition',
-          link: '/requisitions',
-          metadata: { requisitionId: requisition.requisitionId, challanNumber: fulfillment.challanNumber },
+          link: '/requisitions?tab=supplied',
+          metadata: { requisitionId: requisition.requisitionId, challanNumber: fulfillment.challanNumber, tab: 'supplied' },
         });
       } else if (fulfillment.suppliedBy) {
         await broadcastLiveNotification({
@@ -1154,8 +1321,8 @@ export const respondToFulfillmentOffer = async (req, res) => {
           title: 'Requisition Offer Declined',
           message: `${storeLabel} declined offer #${fulfillment.challanNumber} (${requisition.requisitionId}).`,
           type: 'new_requisition',
-          link: '/requisitions',
-          metadata: { requisitionId: requisition.requisitionId, challanNumber: fulfillment.challanNumber },
+          link: '/requisitions?tab=not_supplied',
+          metadata: { requisitionId: requisition.requisitionId, challanNumber: fulfillment.challanNumber, tab: 'not_supplied' },
         });
       } else if (fulfillment.suppliedBy) {
         await broadcastLiveNotification({
