@@ -56,9 +56,10 @@ const addUniqueId = (arr, value) => {
 // 1. Get personalized recommended products (browser cache + logged-in user DB + generic expansion)
 export const getRecommendedProducts = async (req, res) => {
   try {
-    const page = Math.max(1, parseInt(req.query.page) || 1);
-    const limit = Math.max(1, parseInt(req.query.limit) || 90);
-    const skip = (page - 1) * limit;
+    // Single-page personalized picks capped at maximum 18 items
+    const page = 1;
+    const limit = Math.min(18, Math.max(1, parseInt(req.query.limit) || 18));
+    const skip = 0;
 
     // 1. Collect interests from cookie + optional client query params (browser cache)
     const cookieInterests = parseInterestCookie(req.headers.cookie);
@@ -308,30 +309,16 @@ export const getRecommendedProducts = async (req, res) => {
 
     const pageSlice = scoredProducts.slice(skip, skip + limit);
 
-    // Cap "Recommended" badges proportionally to catalog size (e.g. 1 badge for a 7-product store, up to 6 max)
-    const maxRecommendedBadges =
-      total > 0
-        ? Math.min(MAX_RECOMMENDED_BADGES, Math.max(1, Math.floor(total * 0.25)))
-        : 0;
-
-    // Mark only top strongest qualified matches with the "Recommended" badge
-    let badgeCount = 0;
-    const recommendedWithDetails = pageSlice.map(({ product: p, badgeScore }) => {
+    // Return personalized items without any "Recommended" badge
+    const recommendedWithDetails = pageSlice.map(({ product: p }) => {
       const priceInfo = computeEffectivePrice(p);
       const seo = buildProductSeo(p);
-      const showBadge =
-        page === 1 &&
-        hasStrongIntent &&
-        badgeScore >= MIN_BADGE_SCORE &&
-        badgeCount < maxRecommendedBadges;
-
-      if (showBadge) badgeCount += 1;
 
       return {
         ...p,
         priceInfo,
         seo,
-        isRecommended: showBadge,
+        isRecommended: false,
       };
     });
 
@@ -340,8 +327,8 @@ export const getRecommendedProducts = async (req, res) => {
       isPersonalized: hasInterests,
       page,
       limit,
-      totalProducts: total,
-      totalPages: Math.ceil(total / limit) || 1,
+      totalProducts: recommendedWithDetails.length,
+      totalPages: 1,
       userInterests: {
         recentSearches: merged.searchHistory.slice(0, 5),
         genericsTracked: expandedGenerics.slice(0, 5),

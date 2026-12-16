@@ -206,9 +206,37 @@ export const verifyRegistrationOtp = async (req, res) => {
       // Remove from PendingRegistration
       await PendingRegistration.deleteOne({ _id: pending._id });
 
+      // Issue session tokens so user is auto-logged-in for delivery address setup
+      await Session.deleteMany({ userId: user._id });
+      await Session.create({ userId: user._id });
+
+      const accessToken = jwt.sign({ id: user._id }, process.env.SECRET_KEY, {
+        expiresIn: "10m",
+      });
+      const refreshToken = jwt.sign(
+        { id: user._id },
+        process.env.REFRESH_SECRET_KEY || process.env.SECRET_KEY,
+        { expiresIn: "120d" }
+      );
+
+      user.isLoggedIn = true;
+      await user.save();
+
       return res.status(200).json({
         success: true,
-        message: "Registration completed and verified successfully! You can now log in.",
+        message: "Registration completed and verified successfully!",
+        accessToken,
+        refreshToken,
+        user: {
+          id: user._id,
+          email: user.email,
+          username: user.username,
+          phone: user.phone,
+          photoURL: user.photoURL,
+          role: user.role,
+          isProfileComplete: user.isProfileComplete,
+          deliveryAddress: user.deliveryAddress,
+        },
       });
     }
 
@@ -238,11 +266,36 @@ export const verifyRegistrationOtp = async (req, res) => {
     legacyUser.isVerified = true;
     legacyUser.registrationOtp = null;
     legacyUser.registrationOtpExpired = null;
+    legacyUser.isLoggedIn = true;
     await legacyUser.save();
+
+    await Session.deleteMany({ userId: legacyUser._id });
+    await Session.create({ userId: legacyUser._id });
+
+    const accessToken = jwt.sign({ id: legacyUser._id }, process.env.SECRET_KEY, {
+      expiresIn: "10m",
+    });
+    const refreshToken = jwt.sign(
+      { id: legacyUser._id },
+      process.env.REFRESH_SECRET_KEY || process.env.SECRET_KEY,
+      { expiresIn: "120d" }
+    );
 
     return res.status(200).json({
       success: true,
-      message: "Registration fulfilled and verified successfully! You can now log in.",
+      message: "Registration fulfilled and verified successfully!",
+      accessToken,
+      refreshToken,
+      user: {
+        id: legacyUser._id,
+        email: legacyUser.email,
+        username: legacyUser.username,
+        phone: legacyUser.phone,
+        photoURL: legacyUser.photoURL,
+        role: legacyUser.role,
+        isProfileComplete: legacyUser.isProfileComplete,
+        deliveryAddress: legacyUser.deliveryAddress,
+      },
     });
   } catch (error) {
     return res.status(500).json({
@@ -942,6 +995,9 @@ export const updateUserProfile = async (req, res) => {
           user.deliveryAddress?.country ||
           "Bangladesh",
       };
+      if (user.deliveryAddress.street && user.deliveryAddress.city && user.deliveryAddress.state) {
+        user.isProfileComplete = true;
+      }
     }
 
     await user.save();
@@ -956,6 +1012,7 @@ export const updateUserProfile = async (req, res) => {
         photoURL: user.photoURL,
         address: user.address,
         deliveryAddress: user.deliveryAddress,
+        isProfileComplete: user.isProfileComplete,
         savedDiscounts: user.savedDiscounts,
       },
     });

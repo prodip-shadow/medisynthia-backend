@@ -17,6 +17,7 @@ const productSchema = new mongoose.Schema({
   sideEffect: { type: String },
 
   // Extended Pricing & Clinical Medicine Details (MedEx-style)
+  sellingUnit: { type: String, trim: true, default: "" },
   unitPrice: { type: Number, default: null },
   stripPrice: { type: Number, default: null },
   packPriceInfo: { type: String, trim: true, default: "" },

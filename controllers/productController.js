@@ -148,7 +148,17 @@ export const getProduct = async (req, res) => {
         }
       }
     }
-    if (productGeneric) filter.productGeneric = productGeneric;
+    if (productGeneric) {
+      if (mongoose.Types.ObjectId.isValid(productGeneric)) {
+        filter.productGeneric = productGeneric;
+      } else {
+        const escapedGen = String(productGeneric).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        filter.productGeneric = new RegExp(`^${escapedGen}$`, 'i');
+      }
+    }
+    if (req.query.isMedicine === 'true') {
+      filter.isMedicine = true;
+    }
     if (search) {
       filter.$or = [
         { productName: { $regex: search, $options: 'i' } },
@@ -219,6 +229,7 @@ export const getProduct = async (req, res) => {
       const seo = buildProductSeo(p);
       const formattedDetails = {
         isMedicine: p.isMedicine || false,
+        sellingUnit: p.sellingUnit || '',
         dosageForm: p.dosageForm || p.dose || '',
         packSize: p.packSize || '',
         strength: p.strength || '',
@@ -555,6 +566,7 @@ export const addProduct = async (req, res) => {
       productDescription: data.productDescription || undefined,
       sideEffect: data.sideEffect || undefined,
 
+      sellingUnit: data.sellingUnit?.trim() || "",
       unitPrice: data.unitPrice !== undefined && data.unitPrice !== "" && !isNaN(Number(data.unitPrice)) ? Number(data.unitPrice) : null,
       stripPrice: data.stripPrice !== undefined && data.stripPrice !== "" && !isNaN(Number(data.stripPrice)) ? Number(data.stripPrice) : null,
       packPriceInfo: data.packPriceInfo?.trim() || "",
@@ -659,6 +671,7 @@ export const updateProduct = async (req, res) => {
       productDescription: data.productDescription || undefined,
       sideEffect: data.sideEffect || undefined,
 
+      sellingUnit: data.sellingUnit !== undefined ? data.sellingUnit.trim() : undefined,
       unitPrice: data.unitPrice !== undefined ? (data.unitPrice === "" ? null : Number(data.unitPrice)) : undefined,
       stripPrice: data.stripPrice !== undefined ? (data.stripPrice === "" ? null : Number(data.stripPrice)) : undefined,
       packPriceInfo: data.packPriceInfo !== undefined ? data.packPriceInfo.trim() : undefined,
@@ -1176,6 +1189,7 @@ export const searchProducts = async (req, res) => {
       const seo = buildProductSeo(p);
       const formattedDetails = {
         isMedicine: p.isMedicine || false,
+        sellingUnit: p.sellingUnit || '',
         dosageForm: p.dosageForm || p.dose || '',
         packSize: p.packSize || '',
         strength: p.strength || '',

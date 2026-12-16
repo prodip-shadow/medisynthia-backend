@@ -188,6 +188,7 @@ export const addStoreOwnerProduct = async (req, res) => {
       productDescription: data.productDescription || undefined,
       sideEffect: data.sideEffect || undefined,
 
+      sellingUnit: data.sellingUnit?.trim() || "",
       unitPrice: data.unitPrice !== undefined && data.unitPrice !== "" && !isNaN(Number(data.unitPrice)) ? Number(data.unitPrice) : null,
       stripPrice: data.stripPrice !== undefined && data.stripPrice !== "" && !isNaN(Number(data.stripPrice)) ? Number(data.stripPrice) : null,
       packPriceInfo: data.packPriceInfo?.trim() || "",
@@ -293,6 +294,7 @@ export const updateStoreOwnerProduct = async (req, res) => {
     if (data.strength !== undefined) updatedFields.strength = data.strength;
     if (data.dose !== undefined) updatedFields.dose = data.dose;
     if (data.sideEffect !== undefined) updatedFields.sideEffect = data.sideEffect;
+    if (data.sellingUnit !== undefined) updatedFields.sellingUnit = data.sellingUnit.trim();
     if (data.unitPrice !== undefined) updatedFields.unitPrice = data.unitPrice === "" ? null : Number(data.unitPrice);
     if (data.stripPrice !== undefined) updatedFields.stripPrice = data.stripPrice === "" ? null : Number(data.stripPrice);
     if (data.packPriceInfo !== undefined) updatedFields.packPriceInfo = data.packPriceInfo.trim();

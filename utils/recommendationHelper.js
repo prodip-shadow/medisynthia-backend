@@ -28,7 +28,7 @@ const dedupeLimit = (arr = [], limit = 15, caseInsensitive = false) => {
   return out;
 };
 
-export const normalizeViewCounts = (rawCounts = {}, viewedProductIds = [], limit = 20) => {
+export const normalizeViewCounts = (rawCounts = {}, viewedProductIds = [], limit = 18) => {
   const out = {};
   if (!rawCounts || typeof rawCounts !== 'object' || Array.isArray(rawCounts)) {
     return out;
@@ -53,15 +53,15 @@ export const normalizeViewCounts = (rawCounts = {}, viewedProductIds = [], limit
 };
 
 export const normalizeInterests = (raw = {}) => {
-  const viewedProductIds = dedupeLimit(raw.viewedProductIds || [], 20, false);
+  const viewedProductIds = dedupeLimit(raw.viewedProductIds || [], 18, false);
   return {
-    searchHistory: dedupeLimit(raw.searchHistory || [], 15, true),
-    generics: dedupeLimit(raw.generics || [], 15, true),
-    categoryIds: dedupeLimit(raw.categoryIds || [], 15, false),
-    subCategoryIds: dedupeLimit(raw.subCategoryIds || [], 15, false),
+    searchHistory: dedupeLimit(raw.searchHistory || [], 18, true),
+    generics: dedupeLimit(raw.generics || [], 18, true),
+    categoryIds: dedupeLimit(raw.categoryIds || [], 18, false),
+    subCategoryIds: dedupeLimit(raw.subCategoryIds || [], 18, false),
     viewedProductIds,
-    cartProductIds: dedupeLimit(raw.cartProductIds || [], 20, false),
-    viewCounts: normalizeViewCounts(raw.viewCounts || {}, viewedProductIds, 20),
+    cartProductIds: dedupeLimit(raw.cartProductIds || [], 18, false),
+    viewCounts: normalizeViewCounts(raw.viewCounts || {}, viewedProductIds, 18),
   };
 };
 
