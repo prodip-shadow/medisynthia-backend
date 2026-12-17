@@ -197,6 +197,12 @@ const setupChatHandlers = (io) => {
           }
         }
 
+        const hasUploadedFile = await Chat.exists({ fileUrl: String(fileUrl), senderId });
+        if (!hasUploadedFile) {
+          socket.emit("error", { message: "Unauthorized: file was not uploaded by sender" });
+          return;
+        }
+
         // Save file message to database
         const chatMessage = new Chat({
           senderId,

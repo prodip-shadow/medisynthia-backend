@@ -26,6 +26,8 @@ const notificationSchema = new mongoose.Schema(
       type: String,
       enum: [
         "order_status",
+        "prescription_status",
+        "delivery_status",
         "new_order",
         "new_requisition",
         "new_retailer",

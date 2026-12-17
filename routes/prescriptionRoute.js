@@ -21,7 +21,7 @@ const handlePrescriptionUpload = (req, res, next) => {
 
 router.post('/upload', userAuthentication, handlePrescriptionUpload, uploadPrescription);
 router.post('/guest/upload', guestUploadLimiter, handlePrescriptionUpload, uploadPrescription);
-router.put('/update/:id', userAuthentication, uploads.single('file'), updatePrescription);
+router.put('/update/:id', userAuthentication, handlePrescriptionUpload, updatePrescription);
 router.delete('/delete/:id', userAuthentication, deletePrescription);
 router.get('/user/:userId', adminAuthentication, getPrescriptionsByUserId);
 router.get('/get-prescription', userAuthentication, getUserPrescriptions);

@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import { Prescription } from "../models/prescriptionModel.js";
 import { Order } from "../models/orderModel.js";
 import { Products } from "../models/productModel.js";
@@ -93,6 +94,11 @@ export const updatePrescription = async (req, res) => {
     const data = req.body;
     const file = req.file;
 
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      cleanupLocalFile(file);
+      return res.status(400).json({ success: false, message: "Invalid prescription ID" });
+    }
+
     const prescription = await Prescription.findById(id);
     if (!prescription) {
       cleanupLocalFile(file);
@@ -121,8 +127,18 @@ export const updatePrescription = async (req, res) => {
       }
     }
 
-    if (data.notes) {
+    if (data.notes !== undefined) {
       prescription.notes = data.notes;
+    }
+
+    if (prescription.status === 'Approved' && (file || data.notes !== undefined)) {
+      prescription.status = 'Pending';
+      if (prescription.usedByOrderId) {
+        const linkedOrder = await Order.findById(prescription.usedByOrderId).select('orderStatus').lean();
+        if (!linkedOrder || linkedOrder.orderStatus === 'Cancelled') {
+          prescription.usedByOrderId = null;
+        }
+      }
     }
 
     await prescription.save();
@@ -144,8 +160,8 @@ export const deletePrescription = async (req, res) => {
     // Support both path params and query params
     const id = req.params.id || req.query.id;
 
-    if (!id) {
-      return res.status(400).json({ success: false, message: "Prescription ID is required" });
+    if (!id || !mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ success: false, message: "Invalid prescription ID" });
     }
 
     const prescription = await Prescription.findById(id);
@@ -270,8 +286,8 @@ export const getPrescriptionById = async (req, res) => {
   try {
     const { id } = req.params;
 
-    if (!id) {
-      return res.status(400).json({ success: false, message: "Prescription ID is required" });
+    if (!id || !mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ success: false, message: "Invalid prescription ID" });
     }
 
     const prescription = await Prescription.findById(id).populate('userId', 'username email phone photoURL');
@@ -296,8 +312,8 @@ export const updatePrescriptionStatus = async (req, res) => {
     const { id } = req.params;
     const { status, reviewNotes, rejectionReason } = req.body;
 
-    if (!id) {
-      return res.status(400).json({ success: false, message: "Prescription ID is required" });
+    if (!id || !mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ success: false, message: "Invalid prescription ID" });
     }
 
     if (!status) {

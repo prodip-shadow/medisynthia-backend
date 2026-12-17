@@ -1,10 +1,65 @@
 import axios from 'axios';
 import { Order } from '../models/orderModel.js';
 import { Prescription } from '../models/prescriptionModel.js';
+import { Products } from '../models/productModel.js';
 import { User } from '../models/userModel.js';
 import { Cart } from '../models/cartModel.js';
 import { broadcastLiveNotification } from '../socketHandlers/chatHandler.js';
 import { normalizePhone } from '../utils/phoneHelper.js';
+import { rollbackCouponUsage } from './couponController.js';
+
+const rollbackOrderOnPaymentFailure = async (order, paymentData = {}) => {
+  if (!order?._id) return null;
+  const prevOrder = await Order.findOneAndUpdate(
+    {
+      _id: order._id,
+      paymentStatus: { $ne: 'completed' },
+      orderStatus: { $ne: 'Cancelled' },
+    },
+    {
+      $set: {
+        paymentStatus: 'failed',
+        orderStatus: 'Cancelled',
+        paymentDetails: paymentData,
+      },
+    },
+    { new: false }
+  );
+
+  if (!prevOrder) return null;
+
+  for (const item of prevOrder.items || []) {
+    const qty = Number(item.quantity);
+    if (!item.productId || !Number.isInteger(qty) || qty < 1) continue;
+    try {
+      await Products.findByIdAndUpdate(item.productId, { $inc: { stock: qty } });
+    } catch (stockErr) {
+      console.error(`Warning: Failed to restore stock for product ${item.productId}:`, stockErr.message);
+    }
+  }
+
+  if (prevOrder.prescriptionId) {
+    try {
+      await Prescription.findOneAndUpdate(
+        { _id: prevOrder.prescriptionId, usedByOrderId: prevOrder._id },
+        { $set: { usedByOrderId: null } }
+      );
+    } catch (rxErr) {
+      console.error('Warning: Failed to release prescription on payment failure:', rxErr.message);
+    }
+  }
+
+  const couponCode = prevOrder.coupon?.code || prevOrder.couponCode;
+  if (couponCode) {
+    try {
+      await rollbackCouponUsage({ code: couponCode, orderId: prevOrder.orderId });
+    } catch (couponErr) {
+      console.error('Warning: Failed to rollback coupon usage on payment failure:', couponErr.message);
+    }
+  }
+
+  return prevOrder;
+};
 
 // Helper function to initiate an SSLCommerz payment session
 export const initiateSslSession = async (order, customerOverride = {}) => {
@@ -142,6 +197,20 @@ export const initOrderPayment = async (req, res) => {
       }
     }
 
+    if (order.orderStatus === 'Cancelled') {
+      return res.status(400).json({
+        success: false,
+        message: 'Cancelled orders cannot be paid',
+      });
+    }
+
+    if (order.paymentMethod === 'cash_on_delivery') {
+      return res.status(400).json({
+        success: false,
+        message: 'Cash on delivery orders cannot be initialized for online payment',
+      });
+    }
+
     if (order.paymentStatus === 'completed') {
       return res.status(400).json({
         success: false,
@@ -219,6 +288,20 @@ export const sslPaymentSuccess = async (req, res) => {
       return renderRedirect(res, redirectUrl, 'Order not found');
     }
 
+    if (order.orderStatus === 'Cancelled') {
+      return res.status(400).json({
+        success: false,
+        message: 'Cancelled orders cannot be paid',
+      });
+    }
+
+    if (order.paymentMethod === 'cash_on_delivery') {
+      return res.status(400).json({
+        success: false,
+        message: 'Cash on delivery orders cannot be initialized for online payment',
+      });
+    }
+
     if (order.paymentStatus === 'completed') {
       const redirectUrl = `${frontUrl}/confirmation?orderId=${order.orderId}&payment=success`;
       return renderRedirect(res, redirectUrl, 'Payment successful! Redirecting to confirmation...');
@@ -283,9 +366,13 @@ export const sslPaymentSuccess = async (req, res) => {
       const redirectUrl = `${frontUrl}/confirmation?orderId=${order.orderId}&payment=success`;
       return renderRedirect(res, redirectUrl, 'Payment successful! Redirecting to confirmation...');
     } else {
-      order.paymentStatus = 'failed';
-      order.paymentDetails = paymentData;
-      await order.save();
+      const tranId = req.body?.tran_id || req.query?.tran_id;
+      const sessionKey = req.body?.sessionkey || req.query?.sessionkey;
+      const tranMatches = tranId && tranId === (order.tranId || order.orderId);
+      const sessionMatches = sessionKey && order.sslSessionKey && sessionKey === order.sslSessionKey;
+      if (tranMatches || sessionMatches) {
+        await rollbackOrderOnPaymentFailure(order, paymentData);
+      }
 
       const redirectUrl = `${frontUrl}/confirmation?orderId=${order.orderId}&payment=failed&reason=ValidationFailed`;
       return renderRedirect(res, redirectUrl, 'Payment validation failed.');
@@ -302,17 +389,21 @@ export const sslPaymentSuccess = async (req, res) => {
 export const sslPaymentFail = async (req, res) => {
   try {
     const { orderId } = req.params;
-    const paymentData = req.body || {};
+    const paymentData = req.body && Object.keys(req.body).length > 0 ? req.body : (req.query || {});
     const frontUrl = process.env.FRONT_URL || 'http://localhost:3000';
 
-    if (req.method === 'POST' && orderId) {
-      const order = await Order.findOne({ orderId, paymentStatus: { $ne: 'completed' } });
-      const tranMatches = paymentData.tran_id && paymentData.tran_id === order?.orderId;
-      const sessionMatches = paymentData.sessionkey && order?.sslSessionKey && paymentData.sessionkey === order.sslSessionKey;
+    if (orderId) {
+      const order = await Order.findOne({
+        orderId,
+        paymentStatus: { $ne: 'completed' },
+        orderStatus: { $ne: 'Cancelled' },
+      });
+      const tranId = req.body?.tran_id || req.query?.tran_id;
+      const sessionKey = req.body?.sessionkey || req.query?.sessionkey;
+      const tranMatches = tranId && order && tranId === (order.tranId || order.orderId);
+      const sessionMatches = sessionKey && order?.sslSessionKey && sessionKey === order.sslSessionKey;
       if (order && (tranMatches || sessionMatches)) {
-        order.paymentStatus = 'failed';
-        order.paymentDetails = paymentData;
-        await order.save();
+        await rollbackOrderOnPaymentFailure(order, paymentData);
       }
     }
 
@@ -329,17 +420,21 @@ export const sslPaymentFail = async (req, res) => {
 export const sslPaymentCancel = async (req, res) => {
   try {
     const { orderId } = req.params;
-    const paymentData = req.body || {};
+    const paymentData = req.body && Object.keys(req.body).length > 0 ? req.body : (req.query || {});
     const frontUrl = process.env.FRONT_URL || 'http://localhost:3000';
 
-    if (req.method === 'POST' && orderId) {
-      const order = await Order.findOne({ orderId, paymentStatus: { $ne: 'completed' } });
-      const tranMatches = paymentData.tran_id && paymentData.tran_id === order?.orderId;
-      const sessionMatches = paymentData.sessionkey && order?.sslSessionKey && paymentData.sessionkey === order.sslSessionKey;
+    if (orderId) {
+      const order = await Order.findOne({
+        orderId,
+        paymentStatus: { $ne: 'completed' },
+        orderStatus: { $ne: 'Cancelled' },
+      });
+      const tranId = req.body?.tran_id || req.query?.tran_id;
+      const sessionKey = req.body?.sessionkey || req.query?.sessionkey;
+      const tranMatches = tranId && order && tranId === (order.tranId || order.orderId);
+      const sessionMatches = sessionKey && order?.sslSessionKey && sessionKey === order.sslSessionKey;
       if (order && (tranMatches || sessionMatches)) {
-        order.paymentStatus = 'failed';
-        order.paymentDetails = paymentData;
-        await order.save();
+        await rollbackOrderOnPaymentFailure(order, paymentData);
       }
     }
 
@@ -365,6 +460,20 @@ export const sslPaymentIPN = async (req, res) => {
     const order = await Order.findOne({ orderId: tran_id });
     if (!order) {
       return res.status(404).json({ success: false, message: 'Order not found' });
+    }
+
+    if (order.orderStatus === 'Cancelled') {
+      return res.status(400).json({
+        success: false,
+        message: 'Cancelled orders cannot be paid',
+      });
+    }
+
+    if (order.paymentMethod === 'cash_on_delivery') {
+      return res.status(400).json({
+        success: false,
+        message: 'Cash on delivery orders cannot be initialized for online payment',
+      });
     }
 
     if (order.paymentStatus === 'completed') {

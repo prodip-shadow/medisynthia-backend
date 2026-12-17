@@ -228,7 +228,7 @@ export const handleDeliveryWebhook = async (webhookData) => {
     if (order.prescriptionId) {
       const rx = await Prescription.findById(order.prescriptionId);
       if (!rx || rx.status !== 'Approved') {
-        return { success: false, status: 400, message: 'Prescription must be approved before delivery' };
+        return { success: false, status: 400, message: 'Prescription must be approved before shipping or delivery' };
       }
     }
     if (order.paymentMethod !== 'cash_on_delivery' && order.paymentStatus !== 'completed') {
@@ -244,11 +244,23 @@ export const handleDeliveryWebhook = async (webhookData) => {
     if (order.orderStatus === 'Delivered') {
       throw new Error(`Cannot revert delivered order ${order.orderId} to ${normalizedStatus}`);
     }
+    if (order.prescriptionId) {
+      const rx = await Prescription.findById(order.prescriptionId);
+      if (!rx || rx.status !== 'Approved') {
+        return { success: false, status: 400, message: 'Prescription must be approved before shipping or delivery' };
+      }
+    }
     updatedDeliveryStatus = 'in_transit';
     updatedOrderStatus = 'Shipped';
   } else if (['out_for_delivery', 'with_rider'].includes(normalizedStatus)) {
     if (order.orderStatus === 'Delivered') {
       throw new Error(`Cannot revert delivered order ${order.orderId} to ${normalizedStatus}`);
+    }
+    if (order.prescriptionId) {
+      const rx = await Prescription.findById(order.prescriptionId);
+      if (!rx || rx.status !== 'Approved') {
+        return { success: false, status: 400, message: 'Prescription must be approved before shipping or delivery' };
+      }
     }
     updatedDeliveryStatus = 'out_for_delivery';
     updatedOrderStatus = 'Shipped';
@@ -260,13 +272,24 @@ export const handleDeliveryWebhook = async (webhookData) => {
     order.deliveryPartner = {};
   }
 
+  const sanitizeWebhookData = (val) => {
+    if (!val || typeof val !== 'object') return val;
+    if (Array.isArray(val)) return val.map(sanitizeWebhookData);
+    const cleaned = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (k === 'otp' || k === 'delivery_otp' || k === 'deliveryOtp') continue;
+      cleaned[k] = sanitizeWebhookData(v);
+    }
+    return cleaned;
+  };
+
   order.deliveryPartner.deliveryStatus = updatedDeliveryStatus;
   order.deliveryPartner.deliveryAppResponse = {
     ...order.deliveryPartner.deliveryAppResponse,
     lastWebhookUpdate: {
       receivedAt: new Date().toISOString(),
       rawStatus: status,
-      data: webhookData,
+      data: sanitizeWebhookData(webhookData),
     },
   };
   order.orderStatus = updatedOrderStatus;

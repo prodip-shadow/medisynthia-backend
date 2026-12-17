@@ -1,9 +1,11 @@
 import express from "express";
 import fs from "fs";
 import path from "path";
+import mongoose from "mongoose";
 import { fileURLToPath } from "url";
 import upload from "../middleware/upload.js";
 import Chat from "../models/chatModel.js";
+import { Admin } from "../models/adminModel.js";
 import { getIO } from "../socketHandlers/chatHandler.js";
 import { isCloudinaryConfigured, uploadToCloudinary } from "../config/cloudinary.js";
 import { userOrAdminAuthentication } from "../middleware/isAuthentication.js";
@@ -32,6 +34,19 @@ router.post("/", userOrAdminAuthentication, upload.single('file'), async (req, r
         fs.unlinkSync(req.file.path);
       }
       return res.status(400).json({ error: "Receiver ID is required" });
+    }
+
+    if (!isAdmin) {
+      const target = receiverId.toString();
+      const isAllowedAdmin =
+        target === "admin" ||
+        (mongoose.Types.ObjectId.isValid(target) && Boolean(await Admin.exists({ _id: target })));
+      if (!isAllowedAdmin) {
+        if (req.file && fs.existsSync(req.file.path)) {
+          fs.unlinkSync(req.file.path);
+        }
+        return res.status(403).json({ error: "Unauthorized: users can only message support admins" });
+      }
     }
 
     let fileUrl = `/chat/${req.file.filename}`;

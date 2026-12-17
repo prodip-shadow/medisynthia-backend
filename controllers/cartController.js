@@ -121,8 +121,8 @@ export const addToCart = async (req, res) => {
       return res.status(400).json({ success: false, message: "Invalid product ID" });
 
     const qty = Number(quantity);
-    if (!qty || qty <= 0)
-      return res.status(400).json({ success: false, message: "Quantity must be a positive number" });
+    if (!Number.isInteger(qty) || qty < 1)
+      return res.status(400).json({ success: false, message: "Quantity must be a positive integer" });
 
     const product = await Products.findById(productId).populate('category').populate('subCategory');
     if (!product) return res.status(404).json({ success: false, message: "Product not found" });
@@ -209,9 +209,9 @@ export const updateCartItem = async (req, res) => {
     const { quantity } = req.body;
 
     const qty = Number(quantity);
-    if (!qty || qty < 1) return res.status(400).json({
+    if (!Number.isInteger(qty) || qty < 1) return res.status(400).json({
       success: false,
-      message: 'Quantity must be at least 1'
+      message: 'Quantity must be a positive integer'
     });
 
     const cart = await Cart.findOne({ userId });

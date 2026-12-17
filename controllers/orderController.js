@@ -6,7 +6,7 @@ import { User } from '../models/userModel.js';
 import { Products } from '../models/productModel.js';
 import { Prescription } from '../models/prescriptionModel.js';
 import { Coupon } from '../models/couponModel.js';
-import { calculateCouponDiscount } from './couponController.js';
+import { calculateCouponDiscount, claimCouponUsage, rollbackCouponUsage as rollbackCouponUsageAtomic } from './couponController.js';
 import { calculateBuyingHistoryDiscount } from '../utils/buyingHistoryDiscountHelper.js';
 import { broadcastLiveNotification } from '../socketHandlers/chatHandler.js';
 import { generateInvoiceHtml } from '../utils/invoiceHelper.js';
@@ -19,7 +19,9 @@ const maskOtpInInstruction = (value) => {
   if (typeof value !== 'string') return value;
   return value
     .replace(/(Verify Delivery OTP\s*\()[^)]+(\))/gi, '$1******$2')
-    .replace(/(Delivery\s*OTP\s*[:#-]?\s*)\d{4,8}/gi, '$1******');
+    .replace(/(\bOTP\s*[:#-]?\s*)\d{4,8}/gi, '$1******')
+    .replace(/(\(OTP\s+)[^)]+(\))/gi, '$1******$2')
+    .replace(/\b\d{6}\b/g, '******');
 };
 
 const stripOtpFields = (value) => {
@@ -37,11 +39,11 @@ const stripOtpFields = (value) => {
     const plain = typeof value.toObject === 'function' ? value.toObject() : value;
     const result = {};
     for (const [key, val] of Object.entries(plain)) {
-      if (key === 'delivery_otp' || key === 'deliveryOtp') {
+      if (key === 'otp' || key === 'delivery_otp' || key === 'deliveryOtp') {
         continue;
       }
       if (
-        (key === 'special_instruction' || key === 'note' || key === 'courierNotes' || key === 'deliveryNotes') &&
+        (key === 'special_instruction' || key === 'note' || key === 'customNotes' || key === 'courierNotes' || key === 'deliveryNotes') &&
         typeof val === 'string'
       ) {
         result[key] = maskOtpInInstruction(val);
@@ -68,11 +70,12 @@ const validatePrescriptionForOrder = async ({
   userId = null,
   guestPhone = null,
   allowPendingGuest = false,
+  currentOrderId = null,
 }) => {
   if (!requiresPrescription) {
     return {
       valid: true,
-      prescriptionId: prescriptionId && mongoose.Types.ObjectId.isValid(prescriptionId) ? prescriptionId : null,
+      prescriptionId: null,
       isPendingVerification: false,
     };
   }
@@ -88,7 +91,10 @@ const validatePrescriptionForOrder = async ({
     if (prescription.userId) {
       return { valid: false, status: 400, message: "Please upload a guest prescription for this order" };
     }
-    if (prescription.usedByOrderId) {
+    if (
+      prescription.usedByOrderId &&
+      (!currentOrderId || prescription.usedByOrderId.toString() !== currentOrderId.toString())
+    ) {
       return { valid: false, status: 400, message: "This prescription has already been used for another order" };
     }
     const normalizedRxPhone = normalizePhone(prescription.guestPhone);
@@ -154,31 +160,56 @@ const decrementStockAtomically = async (orderItems = []) => {
 };
 
 const replaceOrderStock = async (oldItems = [], newItems = []) => {
-  await restoreStock(oldItems);
-  const stockResult = await decrementStockAtomically(newItems);
-  if (!stockResult.ok) {
-    // Re-apply old stock deductions to preserve original order inventory state
-    for (const item of oldItems) {
-      const qty = Number(item.quantity);
-      if (!item.productId || !Number.isInteger(qty) || qty < 1) continue;
-      await Products.findByIdAndUpdate(item.productId, { $inc: { stock: -qty } });
-    }
-    return stockResult;
+  const deltaMap = new Map();
+  const nameMap = new Map();
+
+  for (const item of oldItems) {
+    const pid = (item.productId?._id || item.productId)?.toString();
+    const qty = Number(item.quantity);
+    if (!pid || !Number.isInteger(qty) || qty < 1) continue;
+    deltaMap.set(pid, (deltaMap.get(pid) || 0) - qty);
+    if (item.name) nameMap.set(pid, item.name);
   }
+
+  for (const item of newItems) {
+    const pid = (item.productId?._id || item.productId)?.toString();
+    const qty = Number(item.quantity);
+    if (!pid || !Number.isInteger(qty) || qty < 1) continue;
+    deltaMap.set(pid, (deltaMap.get(pid) || 0) + qty);
+    if (item.name) nameMap.set(pid, item.name);
+  }
+
+  const decremented = [];
+  for (const [prodId, delta] of deltaMap.entries()) {
+    if (delta > 0) {
+      const updated = await Products.findOneAndUpdate(
+        { _id: prodId, stock: { $gte: delta } },
+        { $inc: { stock: -delta } },
+        { new: true }
+      );
+      if (!updated) {
+        for (const prev of decremented) {
+          await Products.findByIdAndUpdate(prev.prodId, { $inc: { stock: prev.delta } });
+        }
+        return { ok: false, message: `Insufficient stock for ${nameMap.get(prodId) || "product"}` };
+      }
+      decremented.push({ prodId, delta });
+    }
+  }
+
+  for (const [prodId, delta] of deltaMap.entries()) {
+    if (delta < 0) {
+      await Products.findByIdAndUpdate(prodId, { $inc: { stock: -delta } });
+    }
+  }
+
   return { ok: true };
 };
 
 const rollbackCouponUsage = async (couponCode, orderId) => {
   if (!couponCode) return;
   try {
-    const coupon = await Coupon.findOne({ code: couponCode });
-    if (coupon) {
-      coupon.usedCount = Math.max(0, coupon.usedCount - 1);
-      if (Array.isArray(coupon.usedBy)) {
-        coupon.usedBy = coupon.usedBy.filter((u) => u.orderId !== orderId);
-      }
-      await coupon.save();
-    }
+    await rollbackCouponUsageAtomic({ code: couponCode, orderId });
   } catch (couponErr) {
     console.error("Warning: Error rolling back coupon usage:", couponErr.message);
   }
@@ -442,6 +473,8 @@ export const createOrder = async (req, res) => {
       });
     }
 
+    const validatedPrescriptionId = requiresPrescription ? rxCheck.prescriptionId : null;
+
     const stockResult = await decrementStockAtomically(orderItems);
     if (!stockResult.ok) {
       return res.status(400).json({
@@ -456,7 +489,7 @@ export const createOrder = async (req, res) => {
         orderId: undefined,
         userId,
         items: orderItems,
-        prescriptionId: rxCheck.prescriptionId,
+        prescriptionId: validatedPrescriptionId,
         subtotal,
         coupon: appliedCouponData,
         couponDiscount,
@@ -471,22 +504,30 @@ export const createOrder = async (req, res) => {
       throw createErr;
     }
 
-    if (rxCheck.prescriptionId) {
-      await Prescription.findByIdAndUpdate(rxCheck.prescriptionId, { usedByOrderId: order._id });
+    if (requiresPrescription && validatedPrescriptionId) {
+      await Prescription.findByIdAndUpdate(validatedPrescriptionId, { usedByOrderId: order._id });
     }
 
     // Record coupon usage if applied
     if (couponDoc && couponDiscount > 0) {
-      try {
-        couponDoc.usedCount += 1;
-        couponDoc.usedBy.push({
-          userId,
-          orderId: order.orderId,
-          usedAt: new Date(),
+      const claimedCoupon = await claimCouponUsage({
+        code: couponDoc.code,
+        userId,
+        orderId: order.orderId,
+      });
+      if (!claimedCoupon) {
+        await Order.findByIdAndDelete(order._id);
+        await restoreStock(orderItems);
+        if (requiresPrescription && validatedPrescriptionId) {
+          await Prescription.findOneAndUpdate(
+            { _id: validatedPrescriptionId, usedByOrderId: order._id },
+            { $set: { usedByOrderId: null } }
+          );
+        }
+        return res.status(400).json({
+          success: false,
+          message: "Coupon usage limit reached",
         });
-        await couponDoc.save();
-      } catch (couponSaveErr) {
-        console.error("Warning: Error updating coupon usage:", couponSaveErr.message);
       }
     }
 
@@ -664,6 +705,12 @@ export const getOrderById = async (req, res) => {
     }
 
     const safeOrder = req.admin ? sanitizeAdminOrder(order) : order.toObject();
+    if (order.prescriptionId) {
+      const rx = await Prescription.findById(order.prescriptionId).select('status').lean();
+      safeOrder.prescriptionVerificationStatus = rx?.status || order.prescriptionVerificationStatus || null;
+    } else {
+      safeOrder.prescriptionVerificationStatus = order.prescriptionVerificationStatus || null;
+    }
 
     res.status(200).json({
       success: true,
@@ -686,7 +733,7 @@ export const trackOrder = async (req, res) => {
     const query = isObjectId ? { $or: [{ orderId }, { _id: orderId }] } : { orderId };
 
     const order = await Order.findOne(query).select(
-      'orderId orderStatus paymentStatus paymentMethod deliveryPartner carrier trackingNumber items.name items.quantity items.price createdAt updatedAt'
+      'orderId orderStatus paymentStatus paymentMethod prescriptionId prescriptionVerificationStatus deliveryPartner carrier trackingNumber items.name items.quantity items.price createdAt updatedAt'
     );
 
     if (!order) {
@@ -694,6 +741,14 @@ export const trackOrder = async (req, res) => {
         success: false,
         message: "Order not found"
       });
+    }
+
+    let prescriptionVerificationStatus = order.prescriptionVerificationStatus || null;
+    if (order.prescriptionId) {
+      const rx = await Prescription.findById(order.prescriptionId).select('status').lean();
+      if (rx?.status) {
+        prescriptionVerificationStatus = rx.status;
+      }
     }
 
     return res.status(200).json({
@@ -704,6 +759,7 @@ export const trackOrder = async (req, res) => {
         deliveryStatus: order.deliveryPartner?.deliveryStatus || null,
         paymentStatus: order.paymentStatus,
         paymentMethod: order.paymentMethod,
+        prescriptionVerificationStatus,
         carrier: order.carrier || order.deliveryPartner?.carrier || null,
         trackingNumber: order.trackingNumber || order.deliveryPartner?.trackingCode || null,
         estimatedDeliveryDate: order.deliveryPartner?.estimatedDeliveryDate || null,
@@ -763,6 +819,12 @@ export const updateOrderStatus = async (req, res) => {
 
     // If trying to set status to Delivered, require matching OTP if provided or enforce OTP check
     if (orderStatus === 'Delivered') {
+      if (order.paymentMethod !== 'cash_on_delivery' && order.paymentStatus !== 'completed') {
+        return res.status(400).json({
+          success: false,
+          message: "Cannot mark unpaid online order as Delivered before payment completion"
+        });
+      }
       if (!otp) {
         return res.status(400).json({
           success: false,
@@ -775,7 +837,9 @@ export const updateOrderStatus = async (req, res) => {
           message: "Invalid Delivery OTP! Confirmation failed."
         });
       }
-      order.paymentStatus = 'completed';
+      if (order.paymentMethod === 'cash_on_delivery') {
+        order.paymentStatus = 'completed';
+      }
       order.deliveryDate = new Date();
     }
 
@@ -862,10 +926,24 @@ export const confirmOrderDelivery = async (req, res) => {
       });
     }
 
+    if (order.orderStatus === 'Cancelled') {
+      return res.status(400).json({
+        success: false,
+        message: "Cannot confirm delivery for a cancelled order"
+      });
+    }
+
     if (order.orderStatus === 'Delivered') {
       return res.status(400).json({
         success: false,
         message: "Order is already marked as Delivered"
+      });
+    }
+
+    if (order.paymentMethod !== 'cash_on_delivery' && order.paymentStatus !== 'completed') {
+      return res.status(400).json({
+        success: false,
+        message: "Cannot confirm delivery for an unpaid online order before payment completion"
       });
     }
 
@@ -887,7 +965,9 @@ export const confirmOrderDelivery = async (req, res) => {
     }
 
     order.orderStatus = 'Delivered';
-    order.paymentStatus = 'completed';
+    if (order.paymentMethod === 'cash_on_delivery') {
+      order.paymentStatus = 'completed';
+    }
     order.deliveryDate = new Date();
     await order.save();
 
@@ -1030,6 +1110,13 @@ export const cancelOrder = async (req, res) => {
       return res.status(404).json({
         success: false,
         message: "Order not found"
+      });
+    }
+
+    if (!order.userId) {
+      return res.status(403).json({
+        success: false,
+        message: "Guest orders cannot be modified via this endpoint"
       });
     }
 
@@ -1274,16 +1361,18 @@ export const createOrderForCustomer = async (req, res) => {
 
     // Record coupon usage if applied
     if (couponDoc && couponDiscount > 0) {
-      try {
-        couponDoc.usedCount += 1;
-        couponDoc.usedBy.push({
-          userId,
-          orderId: order.orderId,
-          usedAt: new Date(),
+      const claimedCoupon = await claimCouponUsage({
+        code: couponDoc.code,
+        userId,
+        orderId: order.orderId,
+      });
+      if (!claimedCoupon) {
+        await Order.findByIdAndDelete(order._id);
+        await restoreStock(orderItems);
+        return res.status(400).json({
+          success: false,
+          message: "Coupon usage limit reached",
         });
-        await couponDoc.save();
-      } catch (couponErr) {
-        console.error("Warning: Error updating coupon usage:", couponErr.message);
       }
     }
 
@@ -1551,6 +1640,7 @@ export const updateOrderItems = async (req, res) => {
         userId: order.userId || null,
         guestPhone: order.guestInfo?.phone || null,
         allowPendingGuest: false,
+        currentOrderId: order._id,
       });
       if (!rxCheck.valid) {
         return res.status(rxCheck.status).json({
@@ -1559,6 +1649,13 @@ export const updateOrderItems = async (req, res) => {
         });
       }
       order.prescriptionId = rxCheck.prescriptionId;
+    } else if (order.prescriptionId) {
+      await Prescription.findOneAndUpdate(
+        { _id: order.prescriptionId, usedByOrderId: order._id },
+        { $set: { usedByOrderId: null } }
+      );
+      order.prescriptionId = null;
+      order.prescriptionVerificationStatus = undefined;
     }
 
     const stockUpdate = await replaceOrderStock(order.items, validatedItems);
@@ -1618,6 +1715,13 @@ export const updateShippingAddress = async (req, res) => {
     }
 
     // Verify user authorization
+    if (!order.userId) {
+      return res.status(403).json({
+        success: false,
+        message: "Guest orders cannot be modified via this endpoint"
+      });
+    }
+
     if (order.userId.toString() !== req.user._id.toString()) {
       return res.status(403).json({
         success: false,
@@ -1709,6 +1813,7 @@ export const updateOrderByUser = async (req, res) => {
           userId: order.userId || null,
           guestPhone: order.guestInfo?.phone || null,
           allowPendingGuest: false,
+          currentOrderId: order._id,
         });
         if (!rxCheck.valid) {
           return res.status(rxCheck.status).json({
@@ -1717,6 +1822,13 @@ export const updateOrderByUser = async (req, res) => {
           });
         }
         order.prescriptionId = rxCheck.prescriptionId;
+      } else if (order.prescriptionId) {
+        await Prescription.findOneAndUpdate(
+          { _id: order.prescriptionId, usedByOrderId: order._id },
+          { $set: { usedByOrderId: null } }
+        );
+        order.prescriptionId = null;
+        order.prescriptionVerificationStatus = undefined;
       }
       const stockUpdate = await replaceOrderStock(order.items, validatedItems);
       if (!stockUpdate.ok) {
@@ -1779,6 +1891,20 @@ export const updateOrderByAdmin = async (req, res) => {
       });
     }
 
+    if (order.orderStatus === "Cancelled") {
+      return res.status(400).json({
+        success: false,
+        message: "Cannot modify a cancelled order"
+      });
+    }
+
+    if (order.orderStatus === "Delivered" && ["paid", "completed"].includes(order.paymentStatus)) {
+      return res.status(400).json({
+        success: false,
+        message: "Cannot modify a delivered and paid order"
+      });
+    }
+
     // Update shippingAddress or paymentMethod
     if (updates.shippingAddress) order.shippingAddress = updates.shippingAddress;
     if (updates.paymentMethod) order.paymentMethod = updates.paymentMethod;
@@ -1798,7 +1924,8 @@ export const updateOrderByAdmin = async (req, res) => {
           prescriptionId: updates.prescriptionId || order.prescriptionId,
           userId: order.userId || null,
           guestPhone: order.guestInfo?.phone || null,
-          allowPendingGuest: false,
+          allowPendingGuest: Boolean(order.isGuestOrder || !order.userId),
+          currentOrderId: order._id,
         });
         if (!rxCheck.valid) {
           return res.status(rxCheck.status).json({
@@ -1807,15 +1934,20 @@ export const updateOrderByAdmin = async (req, res) => {
           });
         }
         order.prescriptionId = rxCheck.prescriptionId;
+      } else if (order.prescriptionId) {
+        await Prescription.findOneAndUpdate(
+          { _id: order.prescriptionId, usedByOrderId: order._id },
+          { $set: { usedByOrderId: null } }
+        );
+        order.prescriptionId = null;
+        order.prescriptionVerificationStatus = undefined;
       }
-      if (order.orderStatus !== "Cancelled") {
-        const stockUpdate = await replaceOrderStock(order.items, validatedItems);
-        if (!stockUpdate.ok) {
-          return res.status(400).json({
-            success: false,
-            message: stockUpdate.message
-          });
-        }
+      const stockUpdate = await replaceOrderStock(order.items, validatedItems);
+      if (!stockUpdate.ok) {
+        return res.status(400).json({
+          success: false,
+          message: stockUpdate.message
+        });
       }
       order.items = validatedItems;
       await recalculateOrderTotals(order, subtotal);
@@ -2013,7 +2145,7 @@ export const createGuestOrder = async (req, res) => {
     let appliedCouponData = { code: null, discountAmount: 0, discountType: null, discountValue: 0 };
     let couponDoc = null;
 
-    const guestIdentifier = guestInfo.phone.trim();
+    const guestIdentifier = normalizePhone(guestInfo.phone) || guestInfo.phone.trim();
     if (couponCode) {
       const cleanCode = couponCode.toString().trim().toUpperCase();
       couponDoc = await Coupon.findOne({ code: cleanCode });
@@ -2120,17 +2252,25 @@ export const createGuestOrder = async (req, res) => {
     }
 
     if (couponDoc && couponDiscount > 0) {
-      try {
-        couponDoc.usedCount += 1;
-        couponDoc.usedBy.push({
-          userId: null,
-          guestIdentifier,
-          orderId: order.orderId,
-          usedAt: new Date(),
+      const claimedCoupon = await claimCouponUsage({
+        code: couponDoc.code,
+        userId: null,
+        guestIdentifier,
+        orderId: order.orderId,
+      });
+      if (!claimedCoupon) {
+        await Order.findByIdAndDelete(order._id);
+        await restoreStock(orderItems);
+        if (requiresPrescription && validatedPrescriptionId) {
+          await Prescription.findOneAndUpdate(
+            { _id: validatedPrescriptionId, usedByOrderId: order._id },
+            { $set: { usedByOrderId: null } }
+          );
+        }
+        return res.status(400).json({
+          success: false,
+          message: "Coupon usage limit reached",
         });
-        await couponDoc.save();
-      } catch (couponErr) {
-        console.error("Warning: Error updating coupon usage for guest order:", couponErr.message);
       }
     }
 
@@ -2254,8 +2394,8 @@ export const getOrderInvoice = async (req, res) => {
           });
         }
       } else {
-        const providedPhone = (req.query.phone || req.headers['x-order-phone'] || '').toString().trim();
-        const orderPhone = (order.guestInfo?.phone || '').toString().trim();
+        const providedPhone = normalizePhone(req.query.phone || req.headers['x-order-phone']);
+        const orderPhone = normalizePhone(order.guestInfo?.phone);
         if (!providedPhone || !orderPhone || providedPhone !== orderPhone) {
           return res.status(403).json({
             success: false,
@@ -2312,10 +2452,10 @@ export const dispatchOrderToDeliveryApp = async (req, res) => {
       });
     }
 
-    if (order.orderStatus === 'Cancelled') {
+    if (['Delivered', 'Cancelled'].includes(order.orderStatus)) {
       return res.status(400).json({
         success: false,
-        message: "Cannot dispatch a cancelled order to delivery app",
+        message: `Cannot dispatch a ${order.orderStatus.toLowerCase()} order to delivery app`,
       });
     }
 
@@ -2531,7 +2671,15 @@ export const getAdminOrderStats = async (req, res) => {
         {
           $group: {
             _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: 'Asia/Dhaka' } },
-            sales: { $sum: { $ifNull: ['$totalAmount', 0] } },
+            sales: {
+              $sum: {
+                $cond: [
+                  { $in: ['$paymentStatus', ['completed', 'paid']] },
+                  { $ifNull: ['$totalAmount', 0] },
+                  0,
+                ],
+              },
+            },
             orders: { $sum: 1 },
           },
         },

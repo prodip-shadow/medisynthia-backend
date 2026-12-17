@@ -60,7 +60,9 @@ router.get('/users', adminAuthentication, async (req, res) => {
 
     
     // Get user details - only query if we have valid IDs
-    const users = await User.find({ _id: { $in: uniqueUserIds } });
+    const users = await User.find({ _id: { $in: uniqueUserIds } }).select(
+      '-password -otp -otpExpired -registrationOtp -registrationOtpExpired -resetPasswordOtp -resetPasswordOtpExpired -resetToken -resetTokenExpires -token'
+    );
     
     // Get last message and unread count for each user
     const usersWithInfo = await Promise.all(users.map(async (user) => {

@@ -1,5 +1,6 @@
 import { Coupon } from '../models/couponModel.js';
 import mongoose from 'mongoose';
+import { normalizePhone } from '../utils/phoneHelper.js';
 
 /**
  * Helper function to validate coupon eligibility and calculate discount.
@@ -42,9 +43,12 @@ export const calculateCouponDiscount = (coupon, subtotal, userId = null, guestId
       };
     }
   } else if (guestIdentifier && Array.isArray(coupon.usedBy)) {
-    const guestUsageCount = coupon.usedBy.filter(
-      (u) => u.guestIdentifier && u.guestIdentifier === guestIdentifier
-    ).length;
+    const normalizedGuest = normalizePhone(guestIdentifier) || String(guestIdentifier).trim();
+    const guestUsageCount = coupon.usedBy.filter((u) => {
+      if (!u.guestIdentifier) return false;
+      const storedGuest = normalizePhone(u.guestIdentifier) || String(u.guestIdentifier).trim();
+      return storedGuest === normalizedGuest;
+    }).length;
 
     if (guestUsageCount >= coupon.usageLimitPerUser) {
       return {
@@ -80,6 +84,97 @@ export const calculateCouponDiscount = (coupon, subtotal, userId = null, guestId
     discountAmount,
     finalSubtotal,
   };
+};
+
+export const claimCouponUsage = async ({ code, userId = null, guestIdentifier = null, orderId = null }) => {
+  if (!code) return null;
+  const cleanCode = code.toString().trim().toUpperCase();
+  const normalizedGuest = guestIdentifier ? normalizePhone(guestIdentifier) || String(guestIdentifier).trim() : null;
+
+  const usageEntry = {
+    userId: userId || null,
+    guestIdentifier: normalizedGuest,
+    orderId: orderId || null,
+    usedAt: new Date(),
+  };
+
+  const limitFilter = {
+    $or: [
+      { usageLimit: null },
+      { usageLimit: { $exists: false } },
+      { $expr: { $lt: ['$usedCount', '$usageLimit'] } },
+    ],
+  };
+
+  const perUserFilter = userId
+    ? {
+        $expr: {
+          $lt: [
+            {
+              $size: {
+                $filter: {
+                  input: { $ifNull: ['$usedBy', []] },
+                  as: 'u',
+                  cond: { $eq: ['$$u.userId', new mongoose.Types.ObjectId(userId)] },
+                },
+              },
+            },
+            { $ifNull: ['$usageLimitPerUser', 1] },
+          ],
+        },
+      }
+    : normalizedGuest
+      ? {
+          $expr: {
+            $lt: [
+              {
+                $size: {
+                  $filter: {
+                    input: { $ifNull: ['$usedBy', []] },
+                    as: 'u',
+                    cond: { $eq: ['$$u.guestIdentifier', normalizedGuest] },
+                  },
+                },
+              },
+              { $ifNull: ['$usageLimitPerUser', 1] },
+            ],
+          },
+        }
+      : null;
+
+  const andConditions = [limitFilter];
+  if (perUserFilter) {
+    andConditions.push(perUserFilter);
+  }
+
+  return Coupon.findOneAndUpdate(
+    {
+      code: cleanCode,
+      isActive: true,
+      $and: andConditions,
+    },
+    {
+      $inc: { usedCount: 1 },
+      $push: { usedBy: usageEntry },
+    },
+    { new: true }
+  );
+};
+
+export const rollbackCouponUsage = async ({ code, orderId = null }) => {
+  if (!code) return null;
+  const cleanCode = code.toString().trim().toUpperCase();
+  const update = {
+    $inc: { usedCount: -1 },
+  };
+  if (orderId) {
+    update.$pull = { usedBy: { orderId } };
+  }
+  return Coupon.findOneAndUpdate(
+    { code: cleanCode, usedCount: { $gt: 0 } },
+    update,
+    { new: true }
+  );
 };
 
 /* ==========================================================================
