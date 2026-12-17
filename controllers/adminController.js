@@ -392,8 +392,6 @@ export const adminOTPVerify = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: "OTP verified successfully. Admin logged in.",
-      accessToken,
-      refreshToken,
       admin: {
         id: admin._id,
         username: admin.username,
@@ -1129,8 +1127,7 @@ export const refreshAdminToken = async (req, res) => {
 
       return res.status(200).json({
         success: true,
-        message: "Token refreshed successfully",
-        accessToken: newAccessToken
+        message: "Token refreshed successfully"
       });
     } catch (error) {
       return res.status(401).json({

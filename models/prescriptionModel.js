@@ -4,8 +4,10 @@ const prescriptionSchema = new mongoose.Schema({
     userId: {
         type: mongoose.Schema.Types.ObjectId,
         ref: "User",
-        required: true
+        required: false,
+        default: null
     },
+    isGuest: { type: Boolean, default: false },
     notes: { type: String },
     status: { type: String, enum: ['Pending', 'Approved', 'Rejected'], default: 'Pending' },
     prescriptionUrl:{type:String},

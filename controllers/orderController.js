@@ -697,7 +697,7 @@ export const updateOrderStatus = async (req, res) => {
     res.status(200).json({
       success: true,
       message: "Order status updated",
-      order
+      order: sanitizeAdminOrder(order)
     });
   } catch (error) {
     res.status(500).json({
@@ -1260,6 +1260,13 @@ const buildValidatedOrderItems = async (rawItems) => {
       };
     }
 
+    if (product.expiryDate && new Date(product.expiryDate) <= new Date()) {
+      return {
+        errorStatus: 400,
+        errorMessage: `${product.productName || prodId} has expired and cannot be ordered`,
+      };
+    }
+
     const price = computeProductEffectivePrice(product);
     validatedItems.push({
       productId: product._id,
@@ -1524,7 +1531,7 @@ export const updateOrderByUser = async (req, res) => {
     res.status(200).json({
       success: true,
       message: "Order updated successfully",
-      order: updatedOrder
+      order: sanitizeAdminOrder(updatedOrder)
     });
 
   } catch (error) {
@@ -1600,7 +1607,7 @@ export const updateOrderByAdmin = async (req, res) => {
     res.status(200).json({
       success: true,
       message: "Order updated successfully",
-      order: updatedOrder
+      order: sanitizeAdminOrder(updatedOrder)
     });
 
   } catch (error) {
@@ -2103,7 +2110,7 @@ export const dispatchOrderToDeliveryApp = async (req, res) => {
       success: true,
       message: `Order #${order.orderId} delivery data passed to ${dispatchResult.carrier} successfully`,
       dispatchResult,
-      order,
+      order: sanitizeAdminOrder(order),
     });
   } catch (error) {
     console.error("Error dispatching to delivery app:", error);

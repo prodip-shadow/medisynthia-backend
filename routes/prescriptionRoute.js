@@ -5,6 +5,7 @@ import { uploads } from '../config/prescriptionUploadConfig.js';
 const router = express.Router();
 
 router.post('/upload', userAuthentication, uploads.single('file'), uploadPrescription);
+router.post('/guest/upload', uploads.single('file'), uploadPrescription);
 router.put('/update/:id', userAuthentication, uploads.single('file'), updatePrescription);
 router.delete('/delete/:id', userAuthentication, deletePrescription);
 router.get('/user/:userId', adminAuthentication, getPrescriptionsByUserId);

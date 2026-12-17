@@ -19,7 +19,8 @@ if (!fs.existsSync(PRESCRIPTION_DIR)) {
 
 export const uploadPrescription = async (req, res) => {
   try {
-    const userId = req.user?._id || req.user?.id;
+    const userId = req.user?._id || req.user?.id || null;
+    const isGuest = !userId;
     const data = req.body;
     const file = req.file;
 
@@ -42,6 +43,7 @@ export const uploadPrescription = async (req, res) => {
 
     const prescription = await Prescription.create({
       userId,
+      isGuest,
       notes: data.notes,
       prescriptionUrl,
     });

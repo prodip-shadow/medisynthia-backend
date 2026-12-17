@@ -240,8 +240,6 @@ export const verifyRegistrationOtp = async (req, res) => {
       return res.status(200).json({
         success: true,
         message: "Registration completed and verified successfully!",
-        accessToken,
-        refreshToken,
         user: {
           id: user._id,
           email: user.email,
@@ -305,8 +303,6 @@ export const verifyRegistrationOtp = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: "Registration fulfilled and verified successfully!",
-      accessToken,
-      refreshToken,
       user: {
         id: legacyUser._id,
         email: legacyUser.email,
@@ -671,8 +667,6 @@ export const loginUser = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: `Welcome back ${user.username}`,
-      accessToken,
-      refreshToken,
       user: {
         id: user._id,
         email: user.email,
@@ -1311,7 +1305,6 @@ export const refreshUserToken = async (req, res) => {
       return res.status(200).json({
         success: true,
         message: "Token refreshed successfully",
-        accessToken: newAccessToken,
       });
     } catch (error) {
       return res.status(401).json({
@@ -1502,8 +1495,6 @@ export const googleAuth = async (req, res) => {
       return res.status(200).json({
         success: true,
         message: "Google authentication successful",
-        accessToken,
-        refreshToken,
         user: {
           id: user._id,
           email: user.email,
@@ -1681,8 +1672,6 @@ export const googleAuthCallback = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: "Google authentication via URL callback successful",
-      accessToken,
-      refreshToken,
       user: {
         id: user._id,
         email: user.email,
