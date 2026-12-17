@@ -143,6 +143,13 @@ export const addToCart = async (req, res) => {
       });
     }
 
+    if (product.expiryDate && new Date(product.expiryDate) <= new Date()) {
+      return res.status(400).json({
+        success: false,
+        message: `${product.productName} has expired and cannot be ordered`,
+      });
+    }
+
     const productPrice = computeEffectivePrice(product);
     if (isNaN(productPrice)) return res.status(400).json({ success: false, message: "Product price invalid" });
 
@@ -225,6 +232,13 @@ export const updateCartItem = async (req, res) => {
       success: false,
       message: 'Product not found'
     });
+
+    if (product.expiryDate && new Date(product.expiryDate) <= new Date()) {
+      return res.status(400).json({
+        success: false,
+        message: `${product.productName} has expired and cannot be ordered`,
+      });
+    }
 
     if (qty > product.stock) return res.status(400).json({
       success: false,

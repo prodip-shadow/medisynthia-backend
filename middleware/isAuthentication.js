@@ -5,7 +5,26 @@ import { Admin } from '../models/adminModel.js';
 import { Retailer } from '../models/retailerModel.js';
 import { isTokenBlacklisted, blacklistToken } from '../utils/tokenBlacklist.js';
 import { Session } from '../models/sessionModel.js';
+import { parseCookies } from '../utils/cookieHelper.js';
 dotenv.config();
+
+const extractBearerOrCookieToken = (req, cookieKeys = []) => {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const bearer = authHeader.split(' ')[1];
+    if (bearer && bearer !== 'null' && bearer !== 'undefined') {
+      return bearer;
+    }
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  for (const key of cookieKeys) {
+    const val = cookies[key];
+    if (val && val !== 'null' && val !== 'undefined') {
+      return val;
+    }
+  }
+  return null;
+};
 
 const revokeBlockedUserSession = async (userId, token) => {
   try {
@@ -20,16 +39,14 @@ const revokeBlockedUserSession = async (userId, token) => {
 };
 export const userAuthentication = async (req, res, next) => {
   try {
-    const authHeader = req.headers.authorization;
+    const token = extractBearerOrCookieToken(req, ["userAccessToken"]);
 
-    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    if (!token) {
       return res.status(401).json({
         success: false,
         message: "Access token is missing or invalid",
       });
     }
-
-    const token = authHeader.split(" ")[1];
 
     // Check if token is blacklisted
     const blacklisted = await isTokenBlacklisted(token);
@@ -91,16 +108,14 @@ export const userAuthentication = async (req, res, next) => {
 
 export const adminAuthentication = async (req, res, next) => {
   try {
-    const authHeader = req.headers.authorization;
+    const token = extractBearerOrCookieToken(req, ["adminAccessToken"]);
 
-    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    if (!token) {
       return res.status(401).json({
         success: false,
         message: "Access token is missing or invalid",
       });
     }
-
-    const token = authHeader.split(" ")[1];
 
     // Check if token is blacklisted
     const blacklisted = await isTokenBlacklisted(token);
@@ -177,16 +192,14 @@ export const adminAuthentication = async (req, res, next) => {
 
 export const userOrAdminAuthentication = async (req, res, next) => {
   try {
-    const authHeader = req.headers.authorization;
+    const token = extractBearerOrCookieToken(req, ["adminAccessToken", "userAccessToken"]);
 
-    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    if (!token) {
       return res.status(401).json({
         success: false,
         message: "Access token is missing or invalid",
       });
     }
-
-    const token = authHeader.split(" ")[1];
 
     const blacklisted = await isTokenBlacklisted(token);
     if (blacklisted) {
@@ -315,13 +328,8 @@ export const isVerifiedSeller = async (req, res, next) => {
 
 export const optionalUserAuthentication = async (req, res, next) => {
   try {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith("Bearer ")) {
-      req.user = null;
-      return next();
-    }
-    const token = authHeader.split(" ")[1];
-    if (!token || token === "null" || token === "undefined") {
+    const token = extractBearerOrCookieToken(req, ["userAccessToken"]);
+    if (!token) {
       req.user = null;
       return next();
     }

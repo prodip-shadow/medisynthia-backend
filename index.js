@@ -15,6 +15,7 @@ import cors from "cors";
 import { User } from "./models/userModel.js";
 import { Admin } from "./models/adminModel.js";
 import { isTokenBlacklisted } from "./utils/tokenBlacklist.js";
+import { parseCookies } from "./utils/cookieHelper.js";
 
 // Import routes
 import userRoute from './routes/userRoute.js';
@@ -181,11 +182,16 @@ const io = new Server(httpServer, {
 io.use(async (socket, next) => {
   try {
     const authHeader = socket.handshake.auth?.token || socket.handshake.headers?.authorization;
-    if (!authHeader || typeof authHeader !== "string") {
-      return next(new Error("Authentication required"));
+    const cookies = parseCookies(socket.handshake.headers?.cookie);
+    const cookieToken = cookies.adminAccessToken || cookies.userAccessToken;
+
+    let token = null;
+    if (authHeader && typeof authHeader === "string") {
+      token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : authHeader.trim();
+    } else if (cookieToken && typeof cookieToken === "string") {
+      token = cookieToken.trim();
     }
 
-    const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : authHeader.trim();
     if (!token || token === "null" || token === "undefined") {
       return next(new Error("Authentication required"));
     }

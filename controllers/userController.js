@@ -18,6 +18,7 @@ import { blacklistToken, isTokenBlacklisted } from "../utils/tokenBlacklist.js";
 import { Retailer } from "../models/retailerModel.js";
 import { PendingRegistration } from "../models/pendingRegistrationModel.js";
 import { uploadFileAndCleanup, deleteFromCloudinary, cleanupLocalFile } from "../config/cloudinary.js";
+import { parseCookies, setAuthCookies, clearAuthCookies } from "../utils/cookieHelper.js";
 import crypto from "crypto";
 
 const getRefreshSecret = () => {
@@ -234,6 +235,8 @@ export const verifyRegistrationOtp = async (req, res) => {
       user.isLoggedIn = true;
       await user.save();
 
+      setAuthCookies(res, { accessToken, refreshToken, prefix: "user" });
+
       return res.status(200).json({
         success: true,
         message: "Registration completed and verified successfully!",
@@ -296,6 +299,8 @@ export const verifyRegistrationOtp = async (req, res) => {
       refreshToken,
       expiresAt: new Date(Date.now() + 120 * 24 * 60 * 60 * 1000),
     });
+
+    setAuthCookies(res, { accessToken, refreshToken, prefix: "user" });
 
     return res.status(200).json({
       success: true,
@@ -661,6 +666,8 @@ export const loginUser = async (req, res) => {
     user.isLoggedIn = true;
     await user.save();
 
+    setAuthCookies(res, { accessToken, refreshToken, prefix: "user" });
+
     return res.status(200).json({
       success: true,
       message: `Welcome back ${user.username}`,
@@ -691,20 +698,22 @@ export const loginUser = async (req, res) => {
 export const logoutUser = async (req, res) => {
   try {
     const userId = req.user._id;
-    const token = req.headers.authorization?.split(" ")[1];
+    const cookies = parseCookies(req.headers.cookie);
+    const token = req.headers.authorization?.split(" ")[1] || cookies.userAccessToken;
 
     // Blacklist the access token
     if (token) {
       await blacklistToken(token, "access", userId);
     }
 
-    const refreshToken = req.body?.refreshToken || req.headers["x-refresh-token"];
+    const refreshToken = req.body?.refreshToken || req.headers["x-refresh-token"] || cookies.userRefreshToken;
     if (refreshToken) {
       await blacklistToken(refreshToken, "refresh", userId);
     }
 
     await Session.deleteMany({ userId });
     await User.findByIdAndUpdate(userId, { isLoggedIn: false });
+    clearAuthCookies(res, "user");
     res.status(200).json({
       success: true,
       message: "Logged out successfully",
@@ -1230,7 +1239,8 @@ export const getSavedDiscounts = async (req, res) => {
 
 export const refreshUserToken = async (req, res) => {
   try {
-    const { refreshToken } = req.body;
+    const cookies = parseCookies(req.headers.cookie);
+    const refreshToken = req.body?.refreshToken || cookies.userRefreshToken;
 
     if (!refreshToken) {
       return res.status(400).json({
@@ -1295,6 +1305,8 @@ export const refreshUserToken = async (req, res) => {
         process.env.SECRET_KEY,
         { expiresIn: "10m" },
       );
+
+      setAuthCookies(res, { accessToken: newAccessToken, prefix: "user" });
 
       return res.status(200).json({
         success: true,
@@ -1485,6 +1497,8 @@ export const googleAuth = async (req, res) => {
         expiresAt: new Date(Date.now() + 120 * 24 * 60 * 60 * 1000),
       });
 
+      setAuthCookies(res, { accessToken, refreshToken, prefix: "user" });
+
       return res.status(200).json({
         success: true,
         message: "Google authentication successful",
@@ -1661,6 +1675,8 @@ export const googleAuthCallback = async (req, res) => {
       refreshToken,
       expiresAt: new Date(Date.now() + 120 * 24 * 60 * 60 * 1000),
     });
+
+    setAuthCookies(res, { accessToken, refreshToken, prefix: "user" });
 
     return res.status(200).json({
       success: true,

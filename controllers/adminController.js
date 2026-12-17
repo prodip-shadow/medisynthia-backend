@@ -9,6 +9,7 @@ import { sendOtpMail } from '../email/sendOtpMail.js';
 import { validatePasswordStrength } from '../utils/passwordUtils.js';
 import { sanitizeEmail, sanitizeUsername, sanitizePhone, isValidEmail, isValidUsername, isValidPhone } from '../utils/inputSanitization.js';
 import { blacklistToken, isTokenBlacklisted } from '../utils/tokenBlacklist.js';
+import { parseCookies, setAuthCookies, clearAuthCookies } from '../utils/cookieHelper.js';
 import dotenv from 'dotenv'
 import mongoose from 'mongoose';
 import crypto from 'crypto';
@@ -386,6 +387,8 @@ export const adminOTPVerify = async (req, res) => {
     admin.isLoggedIn = true;
     await admin.save();
 
+    setAuthCookies(res, { accessToken, refreshToken, prefix: 'admin' });
+
     return res.status(200).json({
       success: true,
       message: "OTP verified successfully. Admin logged in.",
@@ -413,7 +416,8 @@ export const adminOTPVerify = async (req, res) => {
 export const logoutAdmin = async (req, res) => {
   try {
     const userId = req.admin;
-    const token = req.headers.authorization?.split(" ")[1];
+    const cookies = parseCookies(req.headers.cookie);
+    const token = req.headers.authorization?.split(" ")[1] || cookies.adminAccessToken;
 
     if (!userId) {
       return res.status(401).json({
@@ -427,7 +431,7 @@ export const logoutAdmin = async (req, res) => {
       await blacklistToken(token, 'access', null, userId);
     }
 
-    const refreshToken = req.body?.refreshToken || req.headers['x-refresh-token'];
+    const refreshToken = req.body?.refreshToken || req.headers['x-refresh-token'] || cookies.adminRefreshToken;
     if (refreshToken) {
       await blacklistToken(refreshToken, 'refresh', null, userId);
     }
@@ -444,6 +448,7 @@ export const logoutAdmin = async (req, res) => {
 
     admin.isLoggedIn = false;
     await admin.save();
+    clearAuthCookies(res, 'admin');
 
     return res.status(200).json({
       success: true,
@@ -1060,7 +1065,8 @@ export const getAdminStats = async (req, res) => {
 
 export const refreshAdminToken = async (req, res) => {
   try {
-    const { refreshToken } = req.body;
+    const cookies = parseCookies(req.headers.cookie);
+    const refreshToken = req.body?.refreshToken || cookies.adminRefreshToken;
 
     if (!refreshToken) {
       return res.status(400).json({
@@ -1118,6 +1124,8 @@ export const refreshAdminToken = async (req, res) => {
       }
 
       const newAccessToken = jwt.sign({ id: admin._id, tokenType: 'admin' }, process.env.SECRET_KEY, { expiresIn: "10m" });
+
+      setAuthCookies(res, { accessToken: newAccessToken, prefix: 'admin' });
 
       return res.status(200).json({
         success: true,

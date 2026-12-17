@@ -12,6 +12,15 @@ import { broadcastLiveNotification } from '../socketHandlers/chatHandler.js';
 import { generateInvoiceHtml } from '../utils/invoiceHelper.js';
 import { dispatchToDeliveryApp, handleDeliveryWebhook, SUPPORTED_CARRIERS } from '../utils/deliveryAppHelper.js';
 import { initiateSslSession } from './paymentController.js';
+import { sendOrderConfirmationEmail } from '../email/orderConfirmationMail.js';
+
+const sanitizeAdminOrder = (order) => {
+  const safeOrder = typeof order.toObject === 'function' ? order.toObject() : { ...order };
+  const hasOtp = Boolean(safeOrder.deliveryOtp);
+  delete safeOrder.deliveryOtp;
+  safeOrder.deliveryOtpRequired = hasOtp;
+  return safeOrder;
+};
 
 const validatePrescriptionForOrder = async ({ requiresPrescription, prescriptionId, userId = null }) => {
   if (!requiresPrescription) {
@@ -23,6 +32,9 @@ const validatePrescriptionForOrder = async ({ requiresPrescription, prescription
   const prescription = await Prescription.findById(prescriptionId);
   if (!prescription || prescription.status !== 'Approved') {
     return { valid: false, status: 400, message: "An approved prescription is required for one or more medicines in your order" };
+  }
+  if (!userId && prescription.userId) {
+    return { valid: false, status: 400, message: "Please upload a guest prescription for this order" };
   }
   if (userId && prescription.userId?.toString() !== userId.toString()) {
     return { valid: false, status: 400, message: "Prescription is required for one or more medicines in your order" };
@@ -232,6 +244,13 @@ export const createOrder = async (req, res) => {
           success: false,
           message: `Product '${prod.productName || "Unknown"}' is marked as 'Call for Price' and cannot be ordered online. Please call customer support.`,
           callForPriceHint: prod.callForPriceHint || "Please call for price and availability: +8801XXXXXXXXX"
+        });
+      }
+
+      if (prod.expiryDate && new Date(prod.expiryDate) <= new Date()) {
+        return res.status(400).json({
+          success: false,
+          message: `${prod.productName} has expired and cannot be ordered`,
         });
       }
 
@@ -455,6 +474,21 @@ export const createOrder = async (req, res) => {
       console.error("Live notification error on order creation:", notifErr);
     }
 
+    if (req.user?.email) {
+      sendOrderConfirmationEmail({
+        to: req.user.email,
+        customerName: req.user.username || req.user.name,
+        orderId: order.orderId,
+        items: orderItems,
+        totalAmount: finalTotalAmount,
+        paymentMethod,
+        shippingAddress: normalizedAddress,
+        deliveryOtp: order.deliveryOtp,
+      }).catch((emailErr) => {
+        console.error("Warning: Failed to send order confirmation email:", emailErr.message);
+      });
+    }
+
     return res.status(201).json({
       success: true,
       message: paymentUrl ? "Order created. Redirecting to payment..." : "Order created successfully",
@@ -537,10 +571,7 @@ export const getOrderById = async (req, res) => {
       }
     }
 
-    const safeOrder = order.toObject();
-    if (!req.admin) {
-      delete safeOrder.deliveryOtp;
-    }
+    const safeOrder = req.admin ? sanitizeAdminOrder(order) : order.toObject();
 
     res.status(200).json({
       success: true,
@@ -964,6 +995,13 @@ export const createOrderForCustomer = async (req, res) => {
         });
       }
 
+      if (prod.expiryDate && new Date(prod.expiryDate) <= new Date()) {
+        return res.status(400).json({
+          success: false,
+          message: `${prod.productName} has expired and cannot be ordered`,
+        });
+      }
+
       if (prod.prescriptionRequired) {
         requiresPrescription = true;
       }
@@ -1118,14 +1156,15 @@ export const getAllOrders = async (req, res) => {
 
     // Get total count for pagination info
     const totalOrders = await Order.countDocuments();
+    const safeOrders = orders.map(sanitizeAdminOrder);
 
     res.status(200).json({
       success: true,
-      orders,
+      orders: safeOrders,
       page,
       totalPages: Math.ceil(totalOrders / limit),
       totalOrders,
-      count: orders.length
+      count: safeOrders.length
     });
   } catch (error) {
     res.status(500).json({
@@ -1153,11 +1192,12 @@ export const getOrdersByUserId = async (req, res) => {
     const orders = await Order.find({ userId })
       .populate('items.productId', 'productName productImgUrl')
       .sort({ createdAt: -1 });
+    const safeOrders = orders.map(sanitizeAdminOrder);
 
     res.status(200).json({
       success: true,
-      orders,
-      count: orders.length
+      orders: safeOrders,
+      count: safeOrders.length
     });
   } catch (error) {
     res.status(500).json({
@@ -1691,6 +1731,13 @@ export const createGuestOrder = async (req, res) => {
         });
       }
 
+      if (prod.expiryDate && new Date(prod.expiryDate) <= new Date()) {
+        return res.status(400).json({
+          success: false,
+          message: `${prod.productName} has expired and cannot be ordered`,
+        });
+      }
+
       const qty = Number(item.quantity);
       if (!Number.isInteger(qty) || qty < 1) {
         return res.status(400).json({
@@ -1867,6 +1914,21 @@ export const createGuestOrder = async (req, res) => {
       });
     } catch (notifErr) {
       console.error("Live notification error on guest order creation:", notifErr);
+    }
+
+    if (guestInfo?.email) {
+      sendOrderConfirmationEmail({
+        to: guestInfo.email,
+        customerName: guestInfo.name,
+        orderId: order.orderId,
+        items: orderItems,
+        totalAmount: finalTotalAmount,
+        paymentMethod,
+        shippingAddress: normalizedAddress,
+        deliveryOtp: order.deliveryOtp,
+      }).catch((emailErr) => {
+        console.error("Warning: Failed to send guest order confirmation email:", emailErr.message);
+      });
     }
 
     return res.status(201).json({
