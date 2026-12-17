@@ -42,11 +42,11 @@ const uploadSupplierImage = multer({
 });
 
 // Routes
-router.post("/", uploadSupplierImage.single("image"),adminAuthentication, addSupplier);
+router.post("/", adminAuthentication, uploadSupplierImage.single("image"), addSupplier);
 router.get("/",adminAuthentication, getSuppliers);
 router.get("/:id",adminAuthentication, getSupplierById);
 router.get('/search/:q',adminAuthentication, searchSuppliers);
-router.put("/:id", uploadSupplierImage.single("image"),adminAuthentication, updateSupplier);
+router.put("/:id", adminAuthentication, uploadSupplierImage.single("image"), updateSupplier);
 router.delete("/:id",adminAuthentication, deleteSupplier);
 
 export default router;

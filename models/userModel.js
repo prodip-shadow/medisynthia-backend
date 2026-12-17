@@ -31,6 +31,8 @@ const userSchema = new mongoose.Schema(
     token: { type: String, default: null },
     otp: { type: String, default: null },
     otpExpired: { type: Date, default: null },
+    resetPasswordToken: { type: String, default: null },
+    resetPasswordExpires: { type: Date, default: null },
     registrationOtp: { type: String, default: null },
     registrationOtpExpired: { type: Date, default: null },
     role: { type: String, enum: ['user', 'retailer'], default: 'user' },

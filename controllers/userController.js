@@ -14,10 +14,18 @@ import {
   isValidUsername,
   isValidPhone,
 } from "../utils/inputSanitization.js";
-import { blacklistToken } from "../utils/tokenBlacklist.js";
+import { blacklistToken, isTokenBlacklisted } from "../utils/tokenBlacklist.js";
 import { Retailer } from "../models/retailerModel.js";
 import { PendingRegistration } from "../models/pendingRegistrationModel.js";
 import { uploadFileAndCleanup, deleteFromCloudinary, cleanupLocalFile } from "../config/cloudinary.js";
+import crypto from "crypto";
+
+const getRefreshSecret = () => {
+  if (process.env.REFRESH_SECRET_KEY) {
+    return process.env.REFRESH_SECRET_KEY;
+  }
+  return crypto.createHmac("sha256", process.env.SECRET_KEY || "").update("refresh-token-secret").digest("hex");
+};
 
 export const registerUser = async (req, res) => {
   try {
@@ -70,7 +78,7 @@ export const registerUser = async (req, res) => {
     }
 
     const hashedPassword = await bcrypt.hash(password, 10);
-    const registrationOtp = Math.floor(100000 + Math.random() * 900000).toString();
+    const registrationOtp = crypto.randomInt(100000, 1000000).toString();
     const registrationOtpExpired = new Date(Date.now() + 10 * 60 * 1000);
 
     const isRetailer = Boolean(req.body.isRetailer || req.body.storeName || req.body.tradeLicenseNo);
@@ -207,17 +215,21 @@ export const verifyRegistrationOtp = async (req, res) => {
       await PendingRegistration.deleteOne({ _id: pending._id });
 
       // Issue session tokens so user is auto-logged-in for delivery address setup
-      await Session.deleteMany({ userId: user._id });
-      await Session.create({ userId: user._id });
-
-      const accessToken = jwt.sign({ id: user._id }, process.env.SECRET_KEY, {
+      const accessToken = jwt.sign({ id: user._id, tokenType: "user" }, process.env.SECRET_KEY, {
         expiresIn: "10m",
       });
       const refreshToken = jwt.sign(
-        { id: user._id },
-        process.env.REFRESH_SECRET_KEY || process.env.SECRET_KEY,
+        { id: user._id, tokenType: "refresh" },
+        getRefreshSecret(),
         { expiresIn: "120d" }
       );
+
+      await Session.deleteMany({ userId: user._id });
+      await Session.create({
+        userId: user._id,
+        refreshToken,
+        expiresAt: new Date(Date.now() + 120 * 24 * 60 * 60 * 1000),
+      });
 
       user.isLoggedIn = true;
       await user.save();
@@ -269,17 +281,21 @@ export const verifyRegistrationOtp = async (req, res) => {
     legacyUser.isLoggedIn = true;
     await legacyUser.save();
 
-    await Session.deleteMany({ userId: legacyUser._id });
-    await Session.create({ userId: legacyUser._id });
-
-    const accessToken = jwt.sign({ id: legacyUser._id }, process.env.SECRET_KEY, {
+    const accessToken = jwt.sign({ id: legacyUser._id, tokenType: "user" }, process.env.SECRET_KEY, {
       expiresIn: "10m",
     });
     const refreshToken = jwt.sign(
-      { id: legacyUser._id },
-      process.env.REFRESH_SECRET_KEY || process.env.SECRET_KEY,
+      { id: legacyUser._id, tokenType: "refresh" },
+      getRefreshSecret(),
       { expiresIn: "120d" }
     );
+
+    await Session.deleteMany({ userId: legacyUser._id });
+    await Session.create({
+      userId: legacyUser._id,
+      refreshToken,
+      expiresAt: new Date(Date.now() + 120 * 24 * 60 * 60 * 1000),
+    });
 
     return res.status(200).json({
       success: true,
@@ -321,7 +337,7 @@ export const resendRegistrationOtp = async (req, res) => {
     // 1. Check PendingRegistration
     const pending = await PendingRegistration.findOne({ email: sanitizedEmail });
     if (pending) {
-      const newOtp = Math.floor(100000 + Math.random() * 900000).toString();
+      const newOtp = crypto.randomInt(100000, 1000000).toString();
       pending.otp = newOtp;
       pending.otpExpires = new Date(Date.now() + 10 * 60 * 1000);
       await pending.save();
@@ -355,7 +371,7 @@ export const resendRegistrationOtp = async (req, res) => {
       });
     }
 
-    const newOtp = Math.floor(100000 + Math.random() * 900000).toString();
+    const newOtp = crypto.randomInt(100000, 1000000).toString();
     user.registrationOtp = newOtp;
     user.registrationOtpExpired = new Date(Date.now() + 10 * 60 * 1000);
     await user.save();
@@ -438,11 +454,64 @@ export const verification = async (req, res) => {
 
 export const resendVerification = async (req, res) => {
   try {
+    const { email } = req.body || {};
+
+    if (email) {
+      const sanitizedEmail = sanitizeEmail(email);
+
+      const pending = await PendingRegistration.findOne({ email: sanitizedEmail });
+      if (pending) {
+        const newOtp = crypto.randomInt(100000, 1000000).toString();
+        pending.otp = newOtp;
+        pending.otpExpires = new Date(Date.now() + 10 * 60 * 1000);
+        await pending.save();
+
+        await sendOtpMail(sanitizedEmail, newOtp, pending.username, {
+          subject: "New OTP for Email Verification",
+          title: "Verify Your Email",
+          message: "Use the one-time passcode (OTP) below to complete your registration.",
+          expiryMinutes: 10,
+        });
+
+        return res.status(200).json({
+          success: true,
+          message: "New OTP sent to your email successfully",
+        });
+      }
+
+      const userByEmail = await User.findOne({ email: sanitizedEmail });
+      if (!userByEmail) {
+        return res.status(404).json({
+          success: false,
+          message: "User not found",
+        });
+      }
+      if (userByEmail.isVerified === true) {
+        return res.status(400).json({
+          success: false,
+          message: "User already verified",
+        });
+      }
+
+      const newToken = jwt.sign({ id: userByEmail._id }, process.env.SECRET_KEY, {
+        expiresIn: "10m",
+      });
+      userByEmail.token = newToken;
+      await userByEmail.save();
+
+      await mailVerification(newToken, userByEmail.email, userByEmail.username, process.env.FRONT_URL);
+
+      return res.status(200).json({
+        success: true,
+        message: "Verification email resent successfully",
+      });
+    }
+
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith("Bearer ")) {
-      return res.status(401).json({
+      return res.status(400).json({
         success: false,
-        message: "Authorization token is missing",
+        message: "Email or authorization token is required",
       });
     }
 
@@ -450,7 +519,7 @@ export const resendVerification = async (req, res) => {
 
     let decoded;
     try {
-      decoded = jwt.verify(token, process.env.SECRET_KEY);
+      decoded = jwt.verify(token, process.env.SECRET_KEY, { ignoreExpiration: true });
     } catch (err) {
       return res.status(400).json({
         success: false,
@@ -530,10 +599,21 @@ export const loginUser = async (req, res) => {
     }
 
     if (user.isBlocked) {
-      await logoutUser(req, res);
+      await Session.deleteMany({ userId: user._id });
+      if (user.isLoggedIn) {
+        user.isLoggedIn = false;
+        await user.save();
+      }
       return res.status(403).json({
         success: false,
         message: "Your account is blocked!",
+      });
+    }
+
+    if (!user.password) {
+      return res.status(400).json({
+        success: false,
+        message: "This account uses Google Sign-In. Please sign in with Google.",
       });
     }
 
@@ -545,6 +625,16 @@ export const loginUser = async (req, res) => {
       });
     }
 
+    // generate access & refresh tokens
+    const accessToken = jwt.sign({ id: user._id, tokenType: "user" }, process.env.SECRET_KEY, {
+      expiresIn: "10m",
+    });
+    const refreshToken = jwt.sign(
+      { id: user._id, tokenType: "refresh" },
+      getRefreshSecret(),
+      { expiresIn: "120d" },
+    );
+
     // check for session and delete it
     const existingSession = await Session.findOne({ userId: user._id });
     if (existingSession) {
@@ -552,17 +642,11 @@ export const loginUser = async (req, res) => {
     }
 
     // create a new session
-    await Session.create({ userId: user._id });
-
-    // generate access & refresh tokens
-    const accessToken = jwt.sign({ id: user._id }, process.env.SECRET_KEY, {
-      expiresIn: "10m",
+    await Session.create({
+      userId: user._id,
+      refreshToken,
+      expiresAt: new Date(Date.now() + 120 * 24 * 60 * 60 * 1000),
     });
-    const refreshToken = jwt.sign(
-      { id: user._id },
-      process.env.REFRESH_SECRET_KEY || process.env.SECRET_KEY,
-      { expiresIn: "120d" },
-    );
 
     const isProfileComplete = Boolean(
       user.deliveryAddress &&
@@ -614,6 +698,11 @@ export const logoutUser = async (req, res) => {
       await blacklistToken(token, "access", userId);
     }
 
+    const refreshToken = req.body?.refreshToken || req.headers["x-refresh-token"];
+    if (refreshToken) {
+      await blacklistToken(refreshToken, "refresh", userId);
+    }
+
     await Session.deleteMany({ userId });
     await User.findByIdAndUpdate(userId, { isLoggedIn: false });
     res.status(200).json({
@@ -630,15 +719,16 @@ export const logoutUser = async (req, res) => {
 
 export const forgetPassword = async (req, res) => {
   try {
-    const { email } = req.body;
+    const rawEmail = req.body?.email;
 
-    if (!email) {
+    if (!rawEmail) {
       return res.status(400).json({
         success: false,
         message: "Email is required",
       });
     }
 
+    const email = String(rawEmail).trim().toLowerCase();
     const user = await User.findOne({ email });
 
     if (!user) {
@@ -648,7 +738,7 @@ export const forgetPassword = async (req, res) => {
       });
     }
 
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    const otp = crypto.randomInt(100000, 1000000).toString();
 
     const otpExpired = new Date(Date.now() + 10 * 60 * 1000);
 
@@ -673,7 +763,7 @@ export const forgetPassword = async (req, res) => {
 
 export const verifyOtp = async (req, res) => {
   const { otp } = req.body;
-  const email = req.params.email;
+  const email = String(req.params.email || "").trim().toLowerCase();
   if (!otp) {
     return res.status(400).json({
       success: false,
@@ -709,13 +799,19 @@ export const verifyOtp = async (req, res) => {
       });
     }
 
+    const resetToken = crypto.randomBytes(32).toString("hex");
+    const hashedResetToken = crypto.createHash("sha256").update(resetToken).digest("hex");
+
     user.otp = null;
     user.otpExpired = null;
+    user.resetPasswordToken = hashedResetToken;
+    user.resetPasswordExpires = new Date(Date.now() + 15 * 60 * 1000);
     await user.save();
 
     return res.status(200).json({
       success: true,
-      message: "OTP verified successfully ",
+      message: "OTP verified successfully",
+      resetToken,
     });
   } catch (error) {
     return res.status(500).json({
@@ -749,6 +845,15 @@ export const changePassword = async (req, res) => {
 
   // Validate password fields
   const { password, confirmPassword } = req.body;
+  const resetToken = req.body.resetToken || req.headers["x-reset-token"];
+
+  if (!resetToken) {
+    return res.status(400).json({
+      success: false,
+      message: "Reset token is required",
+    });
+  }
+
   if (!password || !confirmPassword) {
     return res.status(400).json({
       success: false,
@@ -781,9 +886,30 @@ export const changePassword = async (req, res) => {
         message: "User not found",
       });
     }
+
+    const hashedResetToken = crypto.createHash("sha256").update(resetToken).digest("hex");
+    if (!user.resetPasswordToken || !user.resetPasswordExpires || user.resetPasswordToken !== hashedResetToken) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid reset token",
+      });
+    }
+
+    if (user.resetPasswordExpires < new Date()) {
+      return res.status(400).json({
+        success: false,
+        message: "Reset token has expired. Please request a new OTP",
+      });
+    }
+
     const hashPass = await bcrypt.hash(password, 10);
     user.password = hashPass;
+    user.resetPasswordToken = null;
+    user.resetPasswordExpires = null;
+    user.isLoggedIn = false;
     await user.save();
+
+    await Session.deleteMany({ userId: user._id });
 
     return res.status(200).json({
       success: true,
@@ -917,7 +1043,7 @@ export const getUserProfile = async (req, res) => {
     const userId = req.user._id;
 
     const user = await User.findById(userId).select(
-      "-password -otp -otpExpired -token",
+      "-password -otp -otpExpired -token -registrationOtp -registrationOtpExpired -resetPasswordToken -resetPasswordExpires",
     );
 
     if (!user) {
@@ -965,7 +1091,14 @@ export const updateUserProfile = async (req, res) => {
       user.photoURL = await uploadFileAndCleanup(file, "medisynthia/profiles");
       await deleteFromCloudinary(previousPhoto);
     } else if (photoURL) {
-      user.photoURL = photoURL;
+      const trimmedPhotoURL = String(photoURL).trim();
+      if (!/^https?:\/\//i.test(trimmedPhotoURL)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid photoURL: must start with http:// or https://",
+        });
+      }
+      user.photoURL = trimmedPhotoURL;
     }
 
     // Update address if provided
@@ -1106,11 +1239,26 @@ export const refreshUserToken = async (req, res) => {
       });
     }
 
+    const blacklisted = await isTokenBlacklisted(refreshToken);
+    if (blacklisted) {
+      return res.status(401).json({
+        success: false,
+        message: "Refresh token has been revoked. Please login again.",
+      });
+    }
+
     try {
       const decoded = jwt.verify(
         refreshToken,
-        process.env.REFRESH_SECRET_KEY || process.env.SECRET_KEY,
+        getRefreshSecret(),
       );
+      if (decoded.tokenType && decoded.tokenType !== "refresh") {
+        return res.status(401).json({
+          success: false,
+          message: "Invalid token type",
+        });
+      }
+
       const user = await User.findById(decoded.id);
 
       if (!user) {
@@ -1120,8 +1268,30 @@ export const refreshUserToken = async (req, res) => {
         });
       }
 
+      if (!user.isVerified) {
+        return res.status(403).json({
+          success: false,
+          message: "User account is not verified",
+        });
+      }
+
+      if (user.isBlocked) {
+        return res.status(403).json({
+          success: false,
+          message: "Your account is blocked!",
+        });
+      }
+
+      const activeSession = await Session.findOne({ userId: user._id, refreshToken });
+      if (!activeSession) {
+        return res.status(401).json({
+          success: false,
+          message: "Session expired or revoked. Please login again.",
+        });
+      }
+
       const newAccessToken = jwt.sign(
-        { id: user._id },
+        { id: user._id, tokenType: "user" },
         process.env.SECRET_KEY,
         { expiresIn: "10m" },
       );
@@ -1297,14 +1467,14 @@ export const googleAuth = async (req, res) => {
 
       // Generate JWT tokens
       const accessToken = jwt.sign(
-        { id: user._id, email: user.email },
+        { id: user._id, email: user.email, tokenType: "user" },
         process.env.SECRET_KEY,
         { expiresIn: "10m" },
       );
 
       const refreshToken = jwt.sign(
-        { id: user._id },
-        process.env.REFRESH_SECRET_KEY || process.env.SECRET_KEY,
+        { id: user._id, tokenType: "refresh" },
+        getRefreshSecret(),
         { expiresIn: "120d" },
       );
 
@@ -1359,7 +1529,7 @@ export const getGoogleAuthUrl = (req, res) => {
     });
   }
 
-  const redirectUri = `${req.protocol}://${req.get("host")}/api/user/google/callback`;
+  const redirectUri = `${req.protocol}://${req.get("host")}/user/google/callback`;
 
   const oauth2Client = new OAuth2Client(
     process.env.GOOGLE_CLIENT_ID,
@@ -1399,7 +1569,7 @@ export const googleAuthCallback = async (req, res) => {
   }
 
   try {
-    const redirectUri = `${req.protocol}://${req.get("host")}/api/user/google/callback`;
+    const redirectUri = `${req.protocol}://${req.get("host")}/user/google/callback`;
     const oauth2Client = new OAuth2Client(
       process.env.GOOGLE_CLIENT_ID,
       process.env.GOOGLE_CLIENT_SECRET,
@@ -1415,6 +1585,12 @@ export const googleAuthCallback = async (req, res) => {
     });
 
     const payload = ticket.getPayload();
+    if (!payload?.email || payload.email_verified === false) {
+      return res.status(403).json({
+        success: false,
+        message: "Google email is not verified",
+      });
+    }
     const email = sanitizeEmail(payload.email);
     const name = sanitizeUsername(payload.name || email.split("@")[0]);
     const photoURL = payload.picture || null;
@@ -1422,6 +1598,12 @@ export const googleAuthCallback = async (req, res) => {
     let user = await User.findOne({ email });
 
     if (user) {
+      if (user.isBlocked) {
+        return res.status(403).json({
+          success: false,
+          message: "Your account is blocked!",
+        });
+      }
       user.googleId = email;
       user.authMethod = "google";
       if (photoURL) user.photoURL = photoURL;
@@ -1463,14 +1645,14 @@ export const googleAuthCallback = async (req, res) => {
     }
 
     const accessToken = jwt.sign(
-      { id: user._id, email: user.email },
+      { id: user._id, email: user.email, tokenType: "user" },
       process.env.SECRET_KEY,
       { expiresIn: "10m" },
     );
 
     const refreshToken = jwt.sign(
-      { id: user._id },
-      process.env.REFRESH_SECRET_KEY || process.env.SECRET_KEY,
+      { id: user._id, tokenType: "refresh" },
+      getRefreshSecret(),
       { expiresIn: "120d" },
     );
 

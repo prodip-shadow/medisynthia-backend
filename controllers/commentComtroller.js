@@ -166,9 +166,23 @@ export const updateComment = async (req, res) => {
   try {
     const { id } = req.params;
     const { content, rating } = req.body;
-    const userId = req.user._id;
+    const userId = req.user?._id;
+    const userRole = req.user?.role;
+    const isAdminMod = ['admin', 'super_admin'].includes(userRole) || Boolean(req.admin);
 
-    const comment = await Comment.findOne({ _id: id, userId });
+    if (rating !== undefined) {
+      const numericRating = Number(rating);
+      if (!Number.isFinite(numericRating) || numericRating < 1 || numericRating > 5) {
+        return res.status(400).json({
+          success: false,
+          message: "Rating must be a number between 1 and 5",
+        });
+      }
+    }
+
+    const comment = isAdminMod
+      ? await Comment.findById(id)
+      : await Comment.findOne({ _id: id, userId });
 
     if (!comment) {
       return res.status(404).json({
@@ -178,7 +192,7 @@ export const updateComment = async (req, res) => {
     }
 
     if (content) comment.content = content;
-    if (rating) comment.rating = rating;
+    if (rating !== undefined) comment.rating = Number(rating);
 
     await comment.save();
     await recalculateProductRating(comment.productId);
@@ -201,13 +215,14 @@ export const updateComment = async (req, res) => {
 export const deleteComment = async (req, res) => {
   try {
     const { id } = req.params;
-    const userId = req.user._id;
-    const userRole = req.user.role; // user or admin
+    const userId = req.user?._id;
+    const userRole = req.user?.role; // user, admin, or super_admin
+    const isAdminMod = ['admin', 'super_admin'].includes(userRole) || Boolean(req.admin);
 
     let comment;
     
-    // If admin, can delete any comment. If user, can only delete own comments
-    if (userRole === 'admin') {
+    // If admin/super_admin, can delete any comment. If user, can only delete own comments
+    if (isAdminMod) {
       comment = await Comment.findById(id);
     } else {
       comment = await Comment.findOne({ _id: id, userId });

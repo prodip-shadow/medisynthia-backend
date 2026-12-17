@@ -169,12 +169,25 @@ export const markNotificationsReadByType = async (req, res) => {
 export const markNotificationAsRead = async (req, res) => {
   try {
     const { id } = req.params;
+    const userId = req.user?._id || req.admin;
+    const userRole = req.user?.role || (req.admin ? "admin" : "user");
+    const isAdminRole = Boolean(req.admin) || userRole === "admin" || userRole === "super_admin";
+
     const notification = await Notification.findById(id);
 
     if (!notification) {
       return res.status(404).json({
         success: false,
         message: "Notification not found",
+      });
+    }
+
+    const isOwner = notification.recipient && userId && notification.recipient.toString() === userId.toString();
+    const isAdminNotification = isAdminRole && notification.recipientRole === "admin";
+    if (!isOwner && !isAdminNotification) {
+      return res.status(403).json({
+        success: false,
+        message: "Unauthorized to modify this notification",
       });
     }
 
@@ -235,7 +248,11 @@ export const markAllNotificationsAsRead = async (req, res) => {
 export const deleteNotification = async (req, res) => {
   try {
     const { id } = req.params;
-    const notification = await Notification.findByIdAndDelete(id);
+    const userId = req.user?._id || req.admin;
+    const userRole = req.user?.role || (req.admin ? "admin" : "user");
+    const isAdminRole = Boolean(req.admin) || userRole === "admin" || userRole === "super_admin";
+
+    const notification = await Notification.findById(id);
 
     if (!notification) {
       return res.status(404).json({
@@ -243,6 +260,17 @@ export const deleteNotification = async (req, res) => {
         message: "Notification not found",
       });
     }
+
+    const isOwner = notification.recipient && userId && notification.recipient.toString() === userId.toString();
+    const isAdminNotification = isAdminRole && notification.recipientRole === "admin";
+    if (!isOwner && !isAdminNotification) {
+      return res.status(403).json({
+        success: false,
+        message: "Unauthorized to delete this notification",
+      });
+    }
+
+    await Notification.findByIdAndDelete(id);
 
     res.status(200).json({
       success: true,

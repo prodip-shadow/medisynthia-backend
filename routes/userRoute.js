@@ -1,5 +1,6 @@
 import express from 'express';
 import { userAuthentication } from '../middleware/isAuthentication.js';
+import { createRateLimiter, createEmailRateLimiter } from '../middleware/rateLimiter.js';
 import { uploadProfileImage } from '../config/multerConfig.js';
 import {
   changePassword,
@@ -31,21 +32,34 @@ import {
 } from '../controllers/commentComtroller.js';
 const router = express.Router();
 
-router.post('/register', registerUser);
-router.post('/verify-registration-otp', verifyRegistrationOtp);
-router.post('/resend-registration-otp', resendRegistrationOtp);
-router.post('/verify', verification);
-router.post('/resendverify', resendVerification);
+// Rate limiters
+const registerLimiter = createRateLimiter(5, 15 * 60 * 1000);
+const loginLimiter = createRateLimiter(10, 15 * 60 * 1000);
+const googleAuthLimiter = createRateLimiter(15, 15 * 60 * 1000);
+const refreshLimiter = createRateLimiter(30, 15 * 60 * 1000);
+const verifyTokenLimiter = createRateLimiter(10, 15 * 60 * 1000);
+const resendVerifyLimiter = createRateLimiter(5, 15 * 60 * 1000);
+const otpVerifyLimiter = createEmailRateLimiter(5, 15 * 60 * 1000);
+const otpResendLimiter = createEmailRateLimiter(5, 10 * 60 * 1000);
+const forgetLimiter = createEmailRateLimiter(5, 15 * 60 * 1000);
+const resetOtpVerifyLimiter = createEmailRateLimiter(5, 15 * 60 * 1000);
+const changePassLimiter = createEmailRateLimiter(5, 15 * 60 * 1000);
 
-router.post('/login', loginUser);
-router.post('/google-auth', googleAuth);
+router.post('/register', registerLimiter, registerUser);
+router.post('/verify-registration-otp', otpVerifyLimiter, verifyRegistrationOtp);
+router.post('/resend-registration-otp', otpResendLimiter, resendRegistrationOtp);
+router.post('/verify', verifyTokenLimiter, verification);
+router.post('/resendverify', resendVerifyLimiter, resendVerification);
+
+router.post('/login', loginLimiter, loginUser);
+router.post('/google-auth', googleAuthLimiter, googleAuth);
 router.get('/google/url', getGoogleAuthUrl);
 router.get('/google/callback', googleAuthCallback);
-router.post('/refresh-token', refreshUserToken);
+router.post('/refresh-token', refreshLimiter, refreshUserToken);
 router.post('/logout', userAuthentication, logoutUser);
-router.post('/forget', forgetPassword);
-router.post('/verifyotp/:email', verifyOtp);
-router.post('/changepass/:email', changePassword);
+router.post('/forget', forgetLimiter, forgetPassword);
+router.post('/verifyotp/:email', resetOtpVerifyLimiter, verifyOtp);
+router.post('/changepass/:email', changePassLimiter, changePassword);
 router.put('/deleveryaddress', userAuthentication, updateDeliveryAddress);
 router.put('/deliveryaddress', userAuthentication, updateDeliveryAddress);
 router.put('/updatebasicaddress', userAuthentication, updateUserBasicInfo);

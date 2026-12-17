@@ -215,18 +215,34 @@ export const handleDeliveryWebhook = async (webhookData) => {
   }
 
   const normalizedStatus = (status || '').toLowerCase().trim();
+
+  if (order.orderStatus === 'Cancelled') {
+    throw new Error(`Cannot update cancelled order ${order.orderId} via delivery webhook`);
+  }
+
   let updatedDeliveryStatus = order.deliveryPartner?.deliveryStatus || 'dispatched';
   let updatedOrderStatus = order.orderStatus;
 
   if (['delivered', 'completed', 'successful'].includes(normalizedStatus)) {
+    if (order.paymentMethod !== 'cash_on_delivery' && order.paymentStatus !== 'completed') {
+      throw new Error(`Cannot mark unpaid online order ${order.orderId} as delivered before payment completion`);
+    }
     updatedDeliveryStatus = 'delivered';
     updatedOrderStatus = 'Delivered';
-    order.paymentStatus = 'completed';
+    if (order.paymentMethod === 'cash_on_delivery') {
+      order.paymentStatus = 'completed';
+    }
     order.deliveryDate = new Date();
   } else if (['in_transit', 'picked_up', 'shipped'].includes(normalizedStatus)) {
+    if (order.orderStatus === 'Delivered') {
+      throw new Error(`Cannot revert delivered order ${order.orderId} to ${normalizedStatus}`);
+    }
     updatedDeliveryStatus = 'in_transit';
     updatedOrderStatus = 'Shipped';
   } else if (['out_for_delivery', 'with_rider'].includes(normalizedStatus)) {
+    if (order.orderStatus === 'Delivered') {
+      throw new Error(`Cannot revert delivered order ${order.orderId} to ${normalizedStatus}`);
+    }
     updatedDeliveryStatus = 'out_for_delivery';
     updatedOrderStatus = 'Shipped';
   } else if (['returned', 'return', 'cancelled'].includes(normalizedStatus)) {

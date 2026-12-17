@@ -13,7 +13,7 @@ import { adminAuthentication } from "../middleware/isAuthentication.js";
 
 const router = express.Router();
 
-router.post("/", uploadSubCategoryImage.single("image"), addSubCategory);
+router.post("/", adminAuthentication, uploadSubCategoryImage.single("image"), addSubCategory);
 router.get("/", getAllSubCategories);
 router.get("/slug/:slug", getSubCategoryBySlug);
 router.get("/admin/", adminAuthentication, getAllSubCategories);

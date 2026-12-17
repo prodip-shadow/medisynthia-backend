@@ -55,6 +55,11 @@ const orderSchema = new mongoose.Schema({
     phone: { type: String, default: '', trim: true },
   },
   items: [orderItemSchema],
+  prescriptionId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Prescription',
+    default: null
+  },
   subtotal: {
     type: Number,
     required: true

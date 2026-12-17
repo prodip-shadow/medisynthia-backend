@@ -230,6 +230,11 @@ export const rejectSellerAdmin = async (req, res) => {
       await User.findByIdAndUpdate(retailer.userId, { role: 'user' });
     }
 
+    await Products.updateMany(
+      { storeOwner: retailer._id },
+      { $set: { isAvailable: false } }
+    );
+
     return res.status(200).json({
       success: true,
       message: 'Seller application rejected',
@@ -262,7 +267,7 @@ export const getRetailerHistoryAdmin = async (req, res) => {
     // 1. Fetch all products listed by this retailer
     const products = await Products.find({ storeOwner: retailer._id })
       .select('productName productPrice isAvailable category discountPercentage averageRating totalReviews createdAt')
-      .populate('category', 'categoryName')
+      .populate('category', 'name')
       .sort({ createdAt: -1 });
 
     const productIds = products.map(p => p._id);
@@ -286,8 +291,10 @@ export const getRetailerHistoryAdmin = async (req, res) => {
       const retailerOrderTotal = retailerItems.reduce((sum, item) => sum + (item.price * item.quantity), 0);
       const itemsCount = retailerItems.reduce((sum, item) => sum + item.quantity, 0);
 
-      if (order.orderStatus !== 'Cancelled') {
+      if (order.orderStatus === 'Delivered' && order.paymentStatus === 'completed') {
         totalSalesRevenue += retailerOrderTotal;
+      }
+      if (order.orderStatus !== 'Cancelled') {
         totalItemsSold += itemsCount;
       }
 
@@ -311,6 +318,7 @@ export const getRetailerHistoryAdmin = async (req, res) => {
 
     const statusCounts = {
       pending: orders.filter(o => o.orderStatus === 'Pending').length,
+      confirmed: orders.filter(o => o.orderStatus === 'Confirmed').length,
       processing: orders.filter(o => o.orderStatus === 'Processing').length,
       shipped: orders.filter(o => o.orderStatus === 'Shipped').length,
       delivered: orders.filter(o => o.orderStatus === 'Delivered').length,

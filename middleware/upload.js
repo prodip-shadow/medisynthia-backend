@@ -50,7 +50,13 @@ const fileFilter = (req, file, cb) => {
     'application/vnd.rar'
   ];
   
-  if (allowedTypes.includes(file.mimetype)) {
+  const allowedExtensions = [
+    '.jpg', '.jpeg', '.png', '.gif', '.webp', '.avif', '.bmp', '.heic', '.heif',
+    '.pdf', '.doc', '.docx', '.txt', '.zip', '.rar'
+  ];
+  const ext = path.extname(file.originalname || '').toLowerCase();
+
+  if (allowedTypes.includes(file.mimetype) && allowedExtensions.includes(ext)) {
     cb(null, true);
   } else {
     cb(new Error(`Unsupported file type: ${file.mimetype}`), false);

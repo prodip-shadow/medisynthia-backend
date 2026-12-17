@@ -8,7 +8,7 @@ import mongoose from 'mongoose';
  * @param {string|mongoose.Types.ObjectId} userId - User ID (optional)
  * @returns {{ valid: boolean, message?: string, discountAmount?: number, finalSubtotal?: number }}
  */
-export const calculateCouponDiscount = (coupon, subtotal, userId = null) => {
+export const calculateCouponDiscount = (coupon, subtotal, userId = null, guestIdentifier = null) => {
   if (!coupon) {
     return { valid: false, message: 'Coupon not found' };
   }
@@ -39,6 +39,17 @@ export const calculateCouponDiscount = (coupon, subtotal, userId = null) => {
       return {
         valid: false,
         message: `You have already used this coupon the maximum allowed times (${coupon.usageLimitPerUser})`,
+      };
+    }
+  } else if (guestIdentifier && Array.isArray(coupon.usedBy)) {
+    const guestUsageCount = coupon.usedBy.filter(
+      (u) => u.guestIdentifier && u.guestIdentifier === guestIdentifier
+    ).length;
+
+    if (guestUsageCount >= coupon.usageLimitPerUser) {
+      return {
+        valid: false,
+        message: `This coupon has already been used the maximum allowed times (${coupon.usageLimitPerUser})`,
       };
     }
   }

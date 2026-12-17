@@ -8,9 +8,13 @@ import dotenv from "dotenv";
 import { createServer } from "http";
 import { Server } from "socket.io";
 import mongoose from "mongoose";
+import jwt from "jsonwebtoken";
 import connectionDB from "./config/dbConnection.js";
 import uploadRoute from './routes/uploadRoute.js';
 import cors from "cors";
+import { User } from "./models/userModel.js";
+import { Admin } from "./models/adminModel.js";
+import { isTokenBlacklisted } from "./utils/tokenBlacklist.js";
 
 // Import routes
 import userRoute from './routes/userRoute.js';
@@ -44,31 +48,61 @@ const PORT = process.env.PORT || 3000;
 
 // Parse CORS origins from environment variables
 const corsOrigins = process.env.CORS_ORIGINS
-  ? process.env.CORS_ORIGINS.split(',').map(url => url.trim())
+  ? process.env.CORS_ORIGINS.split(',').map(url => url.trim()).filter(Boolean)
   : [];
+
+const allowedOrigins = corsOrigins.length > 0
+  ? corsOrigins
+  : (process.env.NODE_ENV === 'production' ? [] : ['http://localhost:3000', 'http://localhost:5173']);
+
+const corsOriginCheck = (origin, callback) => {
+  // Allow requests with no origin (e.g., mobile apps, curl, server-to-server)
+  if (!origin) return callback(null, true);
+  if (allowedOrigins.includes(origin)) {
+    return callback(null, true);
+  }
+  return callback(new Error('Not allowed by CORS'));
+};
 
 // Express app
 const app = express();
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
 
-// CORS Configuration with all HTTP methods - Allow all origins for messenger
+// Security headers middleware
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('X-XSS-Protection', '0');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (process.env.NODE_ENV === 'production') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+  next();
+});
+
+// CORS Configuration
 const corsOptions = {
-  origin: (origin, callback) => {
-    // Allow all origins for messenger/chat functionality
-    callback(null, true);
-  },
+  origin: corsOriginCheck,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS', 'HEAD'],
   credentials: true,
   allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With']
 };
 
 app.use(cors(corsOptions));
-app.use('/upload', uploadRoute);
-// Middleware
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+// Body parsing with explicit size limits
+app.use(express.json({ limit: '100kb' }));
+app.use(express.urlencoded({ extended: true, limit: '100kb' }));
 
-app.use("/uploads", express.static("uploads"));
-app.use("/chat", express.static("chat"));
+app.use('/upload', uploadRoute);
+
+// Serve only public catalog upload folders (never prescriptions or chat)
+app.use("/uploads/products", express.static("uploads/products"));
+app.use("/uploads/category", express.static("uploads/category"));
+app.use("/uploads/subCategory", express.static("uploads/subCategory"));
+app.use("/uploads/suppliers", express.static("uploads/suppliers"));
+app.use("/uploads/carousel", express.static("uploads/carousel"));
 
 // Health check endpoint
 app.get('/health', (req, res) => {
@@ -110,19 +144,7 @@ app.use('/payment', paymentRoute);
 app.use('/api/payment', paymentRoute);
 app.use('/', contactRoute);
 
-// Global error handling middleware
-app.use((err, req, res, next) => {
-  console.error('Unhandled Error:', err);
-
-
-  res.status(err.status || 500).json({
-    success: false,
-    message: err.message || 'Internal Server Error',
-    error: process.env.NODE_ENV === 'development' ? err.stack : undefined
-  });
-});
-
-// 404 handler
+// 404 handler (must come before global error handler)
 app.use((req, res) => {
   res.status(404).json({
     success: false,
@@ -131,16 +153,81 @@ app.use((req, res) => {
   });
 });
 
+// Global error handling middleware
+app.use((err, req, res, next) => {
+  console.error('Unhandled Error:', err);
+
+  const status = err.status || err.statusCode || 500;
+  const isProd = process.env.NODE_ENV === 'production';
+
+  res.status(status).json({
+    success: false,
+    message: isProd && status >= 500 ? 'Internal Server Error' : (err.message || 'Internal Server Error'),
+    error: process.env.NODE_ENV === 'development' ? err.stack : undefined
+  });
+});
+
 // HTTP server
 const httpServer = createServer(app);
-// Socket.IO server - allow all origins for messenger
+// Socket.IO server with CORS allowlist and JWT authentication
 const io = new Server(httpServer, {
   cors: {
-    origin: (origin, callback) => {
-      // Allow all origins for messenger/chat functionality
-      callback(null, true);
-    },
+    origin: corsOriginCheck,
+    methods: ['GET', 'POST'],
+    credentials: true
   },
+});
+
+io.use(async (socket, next) => {
+  try {
+    const authHeader = socket.handshake.auth?.token || socket.handshake.headers?.authorization;
+    if (!authHeader || typeof authHeader !== "string") {
+      return next(new Error("Authentication required"));
+    }
+
+    const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : authHeader.trim();
+    if (!token || token === "null" || token === "undefined") {
+      return next(new Error("Authentication required"));
+    }
+
+    const blacklisted = await isTokenBlacklisted(token);
+    if (blacklisted) {
+      return next(new Error("Token has been revoked"));
+    }
+
+    const decoded = jwt.verify(token, process.env.SECRET_KEY);
+    if (!decoded?.id) {
+      return next(new Error("Invalid token"));
+    }
+
+    let account = null;
+    let isAdmin = false;
+
+    if (decoded.tokenType !== "user") {
+      account = await Admin.findById(decoded.id);
+      if (account) {
+        isAdmin = true;
+      }
+    }
+
+    if (!account && decoded.tokenType !== "admin") {
+      account = await User.findById(decoded.id);
+    }
+
+    if (!account || account.isBlocked) {
+      return next(new Error("Authentication failed"));
+    }
+
+    socket.user = {
+      id: account._id.toString(),
+      role: isAdmin ? (account.role || "admin") : (account.role || "user"),
+      type: isAdmin ? "admin" : "user",
+    };
+
+    return next();
+  } catch (err) {
+    return next(new Error("Authentication failed"));
+  }
 });
 
 // Setup chat handlers
@@ -161,3 +248,18 @@ connectionDB()
 
     process.exit(1);
   });
+
+const gracefulShutdown = (signal) => {
+  console.log(`${signal} received. Shutting down gracefully...`);
+  httpServer.close(async () => {
+    try {
+      await mongoose.connection.close();
+    } catch (err) {
+      console.error("Error closing MongoDB connection:", err.message);
+    }
+    process.exit(0);
+  });
+};
+
+process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+process.on("SIGINT", () => gracefulShutdown("SIGINT"));

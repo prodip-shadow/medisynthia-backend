@@ -1,8 +1,10 @@
 import mongoose from 'mongoose';
+import crypto from 'crypto';
 import { Cart } from '../models/cartModel.js';
 import { Order } from '../models/orderModel.js';
 import { User } from '../models/userModel.js';
 import { Products } from '../models/productModel.js';
+import { Prescription } from '../models/prescriptionModel.js';
 import { Coupon } from '../models/couponModel.js';
 import { calculateCouponDiscount } from './couponController.js';
 import { calculateBuyingHistoryDiscount } from '../utils/buyingHistoryDiscountHelper.js';
@@ -10,6 +12,83 @@ import { broadcastLiveNotification } from '../socketHandlers/chatHandler.js';
 import { generateInvoiceHtml } from '../utils/invoiceHelper.js';
 import { dispatchToDeliveryApp, handleDeliveryWebhook, SUPPORTED_CARRIERS } from '../utils/deliveryAppHelper.js';
 import { initiateSslSession } from './paymentController.js';
+
+const validatePrescriptionForOrder = async ({ requiresPrescription, prescriptionId, userId = null }) => {
+  if (!requiresPrescription) {
+    return { valid: true, prescriptionId: prescriptionId && mongoose.Types.ObjectId.isValid(prescriptionId) ? prescriptionId : null };
+  }
+  if (!prescriptionId || !mongoose.Types.ObjectId.isValid(prescriptionId)) {
+    return { valid: false, status: 400, message: "Prescription is required for one or more medicines in your order" };
+  }
+  const prescription = await Prescription.findById(prescriptionId);
+  if (!prescription || prescription.status !== 'Approved') {
+    return { valid: false, status: 400, message: "An approved prescription is required for one or more medicines in your order" };
+  }
+  if (userId && prescription.userId?.toString() !== userId.toString()) {
+    return { valid: false, status: 400, message: "Prescription is required for one or more medicines in your order" };
+  }
+  return { valid: true, prescriptionId: prescription._id };
+};
+
+const restoreStock = async (items = []) => {
+  for (const item of items) {
+    const qty = Number(item.quantity);
+    if (!item.productId || !Number.isInteger(qty) || qty < 1) continue;
+    try {
+      await Products.findByIdAndUpdate(item.productId, { $inc: { stock: qty } });
+    } catch (err) {
+      console.error(`Warning: Failed to restore stock for product ${item.productId}:`, err.message);
+    }
+  }
+};
+
+const decrementStockAtomically = async (orderItems = []) => {
+  const decremented = [];
+  for (const item of orderItems) {
+    const updated = await Products.findOneAndUpdate(
+      { _id: item.productId, stock: { $gte: item.quantity } },
+      { $inc: { stock: -item.quantity } },
+      { new: true }
+    );
+    if (!updated) {
+      await restoreStock(decremented);
+      return { ok: false, message: `Insufficient stock for ${item.name || "product"}` };
+    }
+    decremented.push(item);
+  }
+  return { ok: true, decremented };
+};
+
+const replaceOrderStock = async (oldItems = [], newItems = []) => {
+  await restoreStock(oldItems);
+  const stockResult = await decrementStockAtomically(newItems);
+  if (!stockResult.ok) {
+    // Re-apply old stock deductions to preserve original order inventory state
+    for (const item of oldItems) {
+      const qty = Number(item.quantity);
+      if (!item.productId || !Number.isInteger(qty) || qty < 1) continue;
+      await Products.findByIdAndUpdate(item.productId, { $inc: { stock: -qty } });
+    }
+    return stockResult;
+  }
+  return { ok: true };
+};
+
+const rollbackCouponUsage = async (couponCode, orderId) => {
+  if (!couponCode) return;
+  try {
+    const coupon = await Coupon.findOne({ code: couponCode });
+    if (coupon) {
+      coupon.usedCount = Math.max(0, coupon.usedCount - 1);
+      if (Array.isArray(coupon.usedBy)) {
+        coupon.usedBy = coupon.usedBy.filter((u) => u.orderId !== orderId);
+      }
+      await coupon.save();
+    }
+  } catch (couponErr) {
+    console.error("Warning: Error rolling back coupon usage:", couponErr.message);
+  }
+};
 
 // Create new order
 export const createOrder = async (req, res) => {
@@ -23,10 +102,10 @@ export const createOrder = async (req, res) => {
 
     const userId = req.user._id;
     const {
-      orderId,
       shippingAddress,
       paymentMethod,
       items,
+      prescriptionId,
     } = req.body;
 
     // Validate required fields
@@ -81,10 +160,10 @@ export const createOrder = async (req, res) => {
 
     const checkoutItems =
       requestedIds.length > 0
-        ? cart.items.filter(ci =>
-            requestedIds.includes(ci._id.toString()) ||
-            requestedIds.includes(ci.productId.toString())
-          )
+        ? cart.items.filter(ci => {
+            const ciProdId = (ci.productId?._id || ci.productId)?.toString();
+            return requestedIds.includes(ci._id.toString()) || (ciProdId && requestedIds.includes(ciProdId));
+          })
         : cart.items;
 
     if (checkoutItems.length === 0) {
@@ -122,6 +201,7 @@ export const createOrder = async (req, res) => {
     };
 
     let totalAmount = 0;
+    let requiresPrescription = false;
     const orderItems = [];
 
     for (const item of checkoutItems) {
@@ -140,6 +220,13 @@ export const createOrder = async (req, res) => {
         }
       }
 
+      if (prod.isAvailable === false || (prod.approvalStatus && prod.approvalStatus !== "approved")) {
+        return res.status(400).json({
+          success: false,
+          message: `Product '${prod.productName || "Unknown"}' is not available for ordering`,
+        });
+      }
+
       if (prod.isCallForPrice) {
         return res.status(400).json({
           success: false,
@@ -148,17 +235,29 @@ export const createOrder = async (req, res) => {
         });
       }
 
+      const qty = Number(item.quantity);
+      if (!Number.isInteger(qty) || qty < 1) {
+        return res.status(400).json({
+          success: false,
+          message: "Each item must have a positive integer quantity"
+        });
+      }
+
+      if (prod.prescriptionRequired) {
+        requiresPrescription = true;
+      }
+
       const price = computeEffectivePrice(prod);
 
       orderItems.push({
         productId: prod._id,
-        quantity: item.quantity,
+        quantity: qty,
         price,
         name: prod.productName || "Unnamed Product",
         image: prod.productImgUrl || ""
       });
 
-      totalAmount += price * item.quantity;
+      totalAmount += price * qty;
     }
 
     // Subtotal of items
@@ -230,30 +329,46 @@ export const createOrder = async (req, res) => {
       });
     }
 
-    // Check if order with same ID already exists (prevent duplicates)
-    if (orderId) {
-      const existingOrder = await Order.findOne({ orderId });
-      if (existingOrder) {
-        return res.status(409).json({
-          success: false,
-          message: "Order with this ID already exists. Please use a unique order ID."
-        });
-      }
+    const rxCheck = await validatePrescriptionForOrder({
+      requiresPrescription,
+      prescriptionId,
+      userId,
+    });
+    if (!rxCheck.valid) {
+      return res.status(rxCheck.status).json({
+        success: false,
+        message: rxCheck.message,
+      });
     }
 
-    const order = await Order.create({
-      orderId: orderId || undefined,
-      userId,
-      items: orderItems,
-      subtotal,
-      coupon: appliedCouponData,
-      couponDiscount,
-      loyaltyDiscount,
-      deliveryCharge,
-      totalAmount: finalTotalAmount,
-      shippingAddress: normalizedAddress,
-      paymentMethod
-    });
+    const stockResult = await decrementStockAtomically(orderItems);
+    if (!stockResult.ok) {
+      return res.status(400).json({
+        success: false,
+        message: stockResult.message,
+      });
+    }
+
+    let order;
+    try {
+      order = await Order.create({
+        orderId: undefined,
+        userId,
+        items: orderItems,
+        prescriptionId: rxCheck.prescriptionId,
+        subtotal,
+        coupon: appliedCouponData,
+        couponDiscount,
+        loyaltyDiscount,
+        deliveryCharge,
+        totalAmount: finalTotalAmount,
+        shippingAddress: normalizedAddress,
+        paymentMethod
+      });
+    } catch (createErr) {
+      await restoreStock(orderItems);
+      throw createErr;
+    }
 
     // Record coupon usage if applied
     if (couponDoc && couponDiscount > 0) {
@@ -274,16 +389,20 @@ export const createOrder = async (req, res) => {
     if (paymentMethod === 'sslcommerz') {
       try {
         const sslRes = await initiateSslSession(order, {
-          name: req.user.name,
+          name: req.user.username || req.user.name,
           email: req.user.email,
           phone: req.user.phone
         });
         paymentUrl = sslRes.gatewayUrl;
       } catch (sslErr) {
         console.error("SSLCommerz initiation error:", sslErr);
-        // Roll back the created order so the user's cart stays intact and can be retried
+        // Roll back the created order, stock, and coupon so the user's cart stays intact and can be retried
         try {
           await Order.findByIdAndDelete(order._id);
+          await restoreStock(orderItems);
+          if (couponDoc && couponDiscount > 0) {
+            await rollbackCouponUsage(couponDoc.code, order.orderId);
+          }
         } catch (rollbackErr) {
           console.error("Failed to rollback order after SSLCommerz error:", rollbackErr.message);
         }
@@ -320,7 +439,7 @@ export const createOrder = async (req, res) => {
 
     const populatedOrder = await Order.findById(order._id)
       .populate("items.productId", "productName productImgUrl")
-      .populate("userId", "name email phone");
+      .populate("userId", "username email phone");
 
     // Trigger Live Push Notification to Admin for New Order (#20)
     try {
@@ -408,14 +527,76 @@ export const getOrderById = async (req, res) => {
       });
     }
 
+    if (!req.admin) {
+      const ownerId = order.userId ? (order.userId._id || order.userId).toString() : null;
+      if (!req.user || !req.user._id || !ownerId || ownerId !== req.user._id.toString()) {
+        return res.status(403).json({
+          success: false,
+          message: "Access denied: you do not have permission to view this order"
+        });
+      }
+    }
+
+    const safeOrder = order.toObject();
+    if (!req.admin) {
+      delete safeOrder.deliveryOtp;
+    }
+
     res.status(200).json({
       success: true,
-      order
+      order: safeOrder
     });
   } catch (error) {
     res.status(500).json({
       success: false,
       message: "Error fetching order",
+      error: error.message
+    });
+  }
+};
+
+// Public safe order tracking summary (strips deliveryOtp and full PII)
+export const trackOrder = async (req, res) => {
+  try {
+    const { orderId } = req.params;
+    const isObjectId = mongoose.Types.ObjectId.isValid(orderId);
+    const query = isObjectId ? { $or: [{ orderId }, { _id: orderId }] } : { orderId };
+
+    const order = await Order.findOne(query).select(
+      'orderId orderStatus paymentStatus paymentMethod deliveryPartner carrier trackingNumber items.name items.quantity items.price createdAt updatedAt'
+    );
+
+    if (!order) {
+      return res.status(404).json({
+        success: false,
+        message: "Order not found"
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      order: {
+        orderId: order.orderId,
+        orderStatus: order.orderStatus,
+        deliveryStatus: order.deliveryPartner?.deliveryStatus || null,
+        paymentStatus: order.paymentStatus,
+        paymentMethod: order.paymentMethod,
+        carrier: order.carrier || order.deliveryPartner?.carrier || null,
+        trackingNumber: order.trackingNumber || order.deliveryPartner?.trackingCode || null,
+        estimatedDeliveryDate: order.deliveryPartner?.estimatedDeliveryDate || null,
+        createdAt: order.createdAt,
+        updatedAt: order.updatedAt,
+        items: (order.items || []).map((item) => ({
+          name: item.name,
+          quantity: item.quantity,
+          price: item.price,
+        })),
+      },
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: "Error tracking order",
       error: error.message
     });
   }
@@ -437,6 +618,8 @@ export const updateOrderStatus = async (req, res) => {
       });
     }
 
+    const wasCancelled = order.orderStatus === 'Cancelled';
+
     // If trying to set status to Delivered, require matching OTP if provided or enforce OTP check
     if (orderStatus === 'Delivered') {
       if (!otp) {
@@ -445,7 +628,7 @@ export const updateOrderStatus = async (req, res) => {
           message: "Delivery OTP is required to set status to Delivered."
         });
       }
-      if (order.deliveryOtp && order.deliveryOtp !== otp.toString().trim()) {
+      if (!order.deliveryOtp || order.deliveryOtp !== otp.toString().trim()) {
         return res.status(400).json({
           success: false,
           message: "Invalid Delivery OTP! Confirmation failed."
@@ -460,6 +643,10 @@ export const updateOrderStatus = async (req, res) => {
     if (carrier) order.carrier = carrier;
 
     await order.save();
+
+    if (!wasCancelled && order.orderStatus === 'Cancelled') {
+      await restoreStock(order.items);
+    }
 
     // Trigger Live Push Notification to User for Order Status Update (#20)
     try {
@@ -558,9 +745,32 @@ export const confirmOrderDelivery = async (req, res) => {
   }
 };
 
+const verifyDeliverySecret = (req, headerNames = ['x-webhook-secret', 'x-api-key']) => {
+  const webhookSecret = process.env.DELIVERY_WEBHOOK_SECRET;
+  if (!webhookSecret) {
+    return { ok: false, status: 503, message: "Delivery webhook secret is not configured" };
+  }
+  const providedSecret = headerNames
+    .map((name) => req.headers[name])
+    .find((val) => val !== undefined && val !== '')
+    ?.toString() || '';
+  const expectedBuf = Buffer.from(webhookSecret, 'utf8');
+  const providedBuf = Buffer.from(providedSecret, 'utf8');
+  if (!providedSecret || expectedBuf.length !== providedBuf.length || !crypto.timingSafeEqual(expectedBuf, providedBuf)) {
+    return { ok: false, status: 401, message: "Unauthorized delivery request" };
+  }
+  return { ok: true };
+};
+
 // Delivery partner/rider endpoint to confirm delivery with OTP (#9, #23)
 export const confirmDeliveryByRider = async (req, res) => {
   try {
+    if (!req.admin) {
+      const authCheck = verifyDeliverySecret(req, ['x-rider-secret', 'x-webhook-secret', 'x-api-key']);
+      if (!authCheck.ok) {
+        return res.status(authCheck.status).json({ success: false, message: authCheck.message });
+      }
+    }
     const { orderId, otp, carrier, trackingNumber } = req.body;
     if (!orderId || !otp) {
       return res.status(400).json({ success: false, message: "Order ID and Delivery OTP are required" });
@@ -571,16 +781,30 @@ export const confirmDeliveryByRider = async (req, res) => {
       return res.status(404).json({ success: false, message: "Order not found" });
     }
 
+    if (order.orderStatus === 'Cancelled') {
+      return res.status(400).json({ success: false, message: "Cannot confirm delivery for a cancelled order" });
+    }
+
     if (order.orderStatus === 'Delivered') {
       return res.status(400).json({ success: false, message: "Order is already marked as Delivered" });
+    }
+
+    if (!order.deliveryOtp) {
+      return res.status(400).json({ success: false, message: "Delivery OTP is not configured for this order" });
     }
 
     if (order.deliveryOtp !== otp.toString().trim()) {
       return res.status(400).json({ success: false, message: "Invalid Delivery OTP code! Confirmation failed." });
     }
 
+    if (order.paymentMethod !== 'cash_on_delivery' && order.paymentStatus !== 'completed') {
+      return res.status(400).json({ success: false, message: "Online payment must be completed before confirming delivery" });
+    }
+
     order.orderStatus = 'Delivered';
-    order.paymentStatus = 'completed';
+    if (order.paymentMethod === 'cash_on_delivery') {
+      order.paymentStatus = 'completed';
+    }
     order.deliveryDate = new Date();
     if (carrier) order.carrier = carrier;
     if (trackingNumber) order.trackingNumber = trackingNumber;
@@ -642,23 +866,21 @@ export const cancelOrder = async (req, res) => {
       });
     }
 
+    if (["Shipped", "Delivered"].includes(order.orderStatus)) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot cancel an order that is already ${order.orderStatus}`
+      });
+    }
+
     order.orderStatus = "Cancelled";
     await order.save();
 
+    await restoreStock(order.items);
+
     // Roll back coupon usage if coupon was applied (#5)
     if (order.coupon && order.coupon.code && order.couponDiscount > 0) {
-      try {
-        const coupon = await Coupon.findOne({ code: order.coupon.code });
-        if (coupon) {
-          coupon.usedCount = Math.max(0, coupon.usedCount - 1);
-          if (Array.isArray(coupon.usedBy)) {
-            coupon.usedBy = coupon.usedBy.filter(u => u.orderId !== order.orderId);
-          }
-          await coupon.save();
-        }
-      } catch (couponErr) {
-        console.error("Warning: Error restoring coupon on cancellation:", couponErr.message);
-      }
+      await rollbackCouponUsage(order.coupon.code, order.orderId);
     }
 
     res.status(200).json({
@@ -679,7 +901,7 @@ export const cancelOrder = async (req, res) => {
 // Admin creates order for a customer
 export const createOrderForCustomer = async (req, res) => {
   try {
-    const { userId, items, shippingAddress, paymentMethod, couponCode } = req.body;
+    const { userId, items, shippingAddress, paymentMethod, couponCode, prescriptionId } = req.body;
 
     if (!userId || !items || !items.length || !shippingAddress || !paymentMethod) {
       return res.status(400).json({
@@ -696,6 +918,7 @@ export const createOrderForCustomer = async (req, res) => {
     }
     const orderItems = [];
     let totalAmount = 0;
+    let requiresPrescription = false;
 
     // compute effective price helper
     const computeEffectivePrice = (p) => {
@@ -716,6 +939,14 @@ export const createOrderForCustomer = async (req, res) => {
 
     for (const item of items) {
       const { productId, quantity } = item;
+      const qty = Number(quantity);
+
+      if (!Number.isInteger(qty) || qty < 1) {
+        return res.status(400).json({
+          success: false,
+          message: 'Each item must have a positive integer quantity'
+        });
+      }
 
       const prod = await Products.findById(productId).populate('category').populate('subCategory');
       if (!prod) {
@@ -733,17 +964,21 @@ export const createOrderForCustomer = async (req, res) => {
         });
       }
 
+      if (prod.prescriptionRequired) {
+        requiresPrescription = true;
+      }
+
       const price = computeEffectivePrice(prod);
 
       orderItems.push({
         productId,
-        quantity,
+        quantity: qty,
         price,
         name: prod.productName || 'Unnamed Product',
         image: prod.productImgUrl || ''
       });
 
-      totalAmount += price * quantity;
+      totalAmount += price * qty;
     }
 
     // Subtotal
@@ -781,6 +1016,26 @@ export const createOrderForCustomer = async (req, res) => {
       }
     }
 
+    const rxCheck = await validatePrescriptionForOrder({
+      requiresPrescription,
+      prescriptionId,
+      userId,
+    });
+    if (!rxCheck.valid) {
+      return res.status(rxCheck.status).json({
+        success: false,
+        message: rxCheck.message,
+      });
+    }
+
+    const stockResult = await decrementStockAtomically(orderItems);
+    if (!stockResult.ok) {
+      return res.status(400).json({
+        success: false,
+        message: stockResult.message,
+      });
+    }
+
     // Add delivery charge
     const deliveryCharge = 120;
     const discountedSubtotal = Math.max(0, +(subtotal - couponDiscount).toFixed(2));
@@ -790,6 +1045,7 @@ export const createOrderForCustomer = async (req, res) => {
       orderId: `ORD${Date.now()}${Math.random().toString(36).substr(2, 9).toUpperCase()}`,
       userId,
       items: orderItems,
+      prescriptionId: rxCheck.prescriptionId,
       subtotal,
       coupon: appliedCouponData,
       couponDiscount,
@@ -801,7 +1057,12 @@ export const createOrderForCustomer = async (req, res) => {
       paymentStatus: 'completed'
     });
 
-    await order.save();
+    try {
+      await order.save();
+    } catch (saveErr) {
+      await restoreStock(orderItems);
+      throw saveErr;
+    }
 
     // Record coupon usage if applied
     if (couponDoc && couponDiscount > 0) {
@@ -819,7 +1080,7 @@ export const createOrderForCustomer = async (req, res) => {
     }
 
     const populatedOrder = await Order.findById(order._id)
-      .populate('userId', 'name email')
+      .populate('userId', 'username email')
       .populate('items.productId', 'name price');
 
     res.status(201).json({
@@ -850,7 +1111,7 @@ export const getAllOrders = async (req, res) => {
 
     // Fetch orders with pagination
     const orders = await Order.find()
-      .populate('userId', 'name email')
+      .populate('userId', 'username email')
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(limit);
@@ -908,12 +1169,113 @@ export const getOrdersByUserId = async (req, res) => {
 };
 
 // Update order items (before shipment)
+const computeProductEffectivePrice = (product) => {
+  if (!product || product.isCallForPrice) return 0;
+  const price = Number(product.productPrice) || 0;
+  const prodDisc = Number(product.discountPercentage) || 0;
+  const subDisc = Number(product.subCategory?.discountPercentage) || 0;
+  const catDisc = Number(product.category?.discountPercentage) || 0;
+  const applied = prodDisc || subDisc || catDisc;
+  return +(price * (1 - applied / 100)).toFixed(2);
+};
+
+const buildValidatedOrderItems = async (rawItems) => {
+  if (!Array.isArray(rawItems) || rawItems.length === 0) {
+    return { errorStatus: 400, errorMessage: "Order must have at least one item" };
+  }
+
+  let subtotal = 0;
+  const validatedItems = [];
+
+  for (const item of rawItems) {
+    const qty = Number(item?.quantity);
+    if (!Number.isInteger(qty) || qty < 1) {
+      return { errorStatus: 400, errorMessage: "Each item must have a positive integer quantity" };
+    }
+
+    const prodId = item?.productId?._id || item?.productId || item?._id;
+    if (!prodId || !mongoose.Types.ObjectId.isValid(prodId)) {
+      return { errorStatus: 400, errorMessage: "Invalid product ID in order items" };
+    }
+
+    const product = await Products.findById(prodId)
+      .populate("category")
+      .populate("subCategory");
+
+    if (!product) {
+      return { errorStatus: 404, errorMessage: `Product with ID ${prodId} not found` };
+    }
+
+    if (product.isAvailable === false || (product.approvalStatus && product.approvalStatus !== "approved")) {
+      return {
+        errorStatus: 400,
+        errorMessage: `Product '${product.productName || prodId}' is not available for ordering`,
+      };
+    }
+
+    if (product.isCallForPrice) {
+      return {
+        errorStatus: 400,
+        errorMessage: `Product '${product.productName || prodId}' is marked as 'Call for Price' and cannot be ordered directly`,
+      };
+    }
+
+    const price = computeProductEffectivePrice(product);
+    validatedItems.push({
+      productId: product._id,
+      quantity: qty,
+      price,
+      name: product.productName || "Unnamed Product",
+      image: product.productImgUrl || "",
+    });
+    subtotal = +(subtotal + price * qty).toFixed(2);
+  }
+
+  return { validatedItems, subtotal };
+};
+
+const recalculateOrderTotals = async (order, newSubtotal) => {
+  let couponDiscount = 0;
+  if (order.coupon?.code) {
+    const couponDoc = await Coupon.findOne({ code: order.coupon.code });
+    if (couponDoc) {
+      const calc = calculateCouponDiscount(couponDoc, newSubtotal, order.userId || null);
+      if (calc.valid) {
+        couponDiscount = calc.discountAmount;
+        order.coupon.discountAmount = calc.discountAmount;
+      } else {
+        order.coupon.discountAmount = 0;
+      }
+    } else {
+      order.coupon.discountAmount = 0;
+    }
+  }
+
+  let loyaltyDiscount = 0;
+  if (order.userId) {
+    try {
+      const loyaltyInfo = await calculateBuyingHistoryDiscount(order.userId, newSubtotal);
+      if (loyaltyInfo && loyaltyInfo.discountAmount > 0) {
+        loyaltyDiscount = loyaltyInfo.discountAmount;
+      }
+    } catch (loyaltyErr) {
+      console.warn("Could not recalculate loyalty discount:", loyaltyErr.message);
+    }
+  }
+
+  const deliveryCharge = order.deliveryCharge !== undefined ? Number(order.deliveryCharge) : 120;
+  order.subtotal = newSubtotal;
+  order.couponDiscount = couponDiscount;
+  order.loyaltyDiscount = loyaltyDiscount;
+  order.totalAmount = +(Math.max(0, newSubtotal - couponDiscount - loyaltyDiscount) + deliveryCharge).toFixed(2);
+};
+
 export const updateOrderItems = async (req, res) => {
   try {
     const { orderId } = req.params;
     const { items } = req.body;
 
-    if (!items || items.length === 0) {
+    if (!items || !Array.isArray(items) || items.length === 0) {
       return res.status(400).json({
         success: false,
         message: "Order must have at least one item"
@@ -929,41 +1291,47 @@ export const updateOrderItems = async (req, res) => {
       });
     }
 
-    // Check if order is in a state that allows editing
-    if (["Shipped", "Delivered", "Cancelled"].includes(order.orderStatus)) {
-      return res.status(400).json({
-        success: false,
-        message: `Cannot modify order items for ${order.orderStatus} orders`
-      });
-    }
-
     // Verify user authorization
-    if (order.userId.toString() !== req.user._id.toString()) {
+    if (!order.userId || order.userId.toString() !== req.user._id.toString()) {
       return res.status(403).json({
         success: false,
         message: "Access denied"
       });
     }
 
-    // Calculate new total amount
-    let totalAmount = 0;
-    const updatedItems = items.map(item => {
-      totalAmount += item.price * item.quantity;
-      return {
-        _id: item._id,
-        productId: item.productId,
-        quantity: item.quantity,
-        price: item.price,
-        name: item.name,
-        image: item.image
-      };
-    });
+    // Check if order is in a state that allows editing
+    if (order.paymentStatus === "completed") {
+      return res.status(400).json({
+        success: false,
+        message: "Cannot modify items on a paid order"
+      });
+    }
 
-    order.items = updatedItems;
-    order.subtotal = totalAmount;
-    const deliveryCharge = order.deliveryCharge !== undefined ? order.deliveryCharge : 120;
-    const finalAmount = +(Math.max(0, totalAmount - (order.couponDiscount || 0)) + deliveryCharge).toFixed(2);
-    order.totalAmount = finalAmount;
+    if (order.orderStatus !== "Pending") {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot modify order items for ${order.orderStatus} orders`
+      });
+    }
+
+    const { errorStatus, errorMessage, validatedItems, subtotal } = await buildValidatedOrderItems(items);
+    if (errorStatus) {
+      return res.status(errorStatus).json({
+        success: false,
+        message: errorMessage,
+      });
+    }
+
+    const stockUpdate = await replaceOrderStock(order.items, validatedItems);
+    if (!stockUpdate.ok) {
+      return res.status(400).json({
+        success: false,
+        message: stockUpdate.message,
+      });
+    }
+
+    order.items = validatedItems;
+    await recalculateOrderTotals(order, subtotal);
     await order.save();
 
     res.status(200).json({
@@ -1068,52 +1436,42 @@ export const updateOrderByUser = async (req, res) => {
       });
     }
 
-    // Allowed fields for user update
-    const allowedFields = ["shippingAddress", "paymentMethod", "items"];
+    if (order.paymentStatus === "completed") {
+      return res.status(400).json({
+        success: false,
+        message: "Cannot modify a paid order"
+      });
+    }
+
+    if (order.orderStatus !== "Pending") {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot modify order with status ${order.orderStatus}`
+      });
+    }
 
     // Update shippingAddress or paymentMethod
     if (updates.shippingAddress) order.shippingAddress = updates.shippingAddress;
     if (updates.paymentMethod) order.paymentMethod = updates.paymentMethod;
 
     // Update items if provided
-    if (updates.items && Array.isArray(updates.items)) {
-      let totalAmount = 0;
-      const newItems = [];
-
-      for (const item of updates.items) {
-        const product = await Products.findById(item.productId)
-          .populate("category")
-          .populate("subCategory");
-
-        if (!product) {
-          return res.status(404).json({
-            success: false,
-            message: `Product with ID ${item.productId} not found`
-          });
-        }
-
-        // Calculate effective price
-        const price = (() => {
-          const prodDisc = Number(product.discountPercentage) || 0;
-          const subDisc = product.subCategory?.discountPercentage || 0;
-          const catDisc = product.category?.discountPercentage || 0;
-          const applied = prodDisc || subDisc || catDisc;
-          return +(product.productPrice * (1 - applied / 100)).toFixed(2);
-        })();
-
-        newItems.push({
-          productId: product._id,
-          quantity: item.quantity,
-          price,
-          name: product.productName,
-          image: product.productImgUrl || ""
+    if (updates.items !== undefined) {
+      const { errorStatus, errorMessage, validatedItems, subtotal } = await buildValidatedOrderItems(updates.items);
+      if (errorStatus) {
+        return res.status(errorStatus).json({
+          success: false,
+          message: errorMessage
         });
-
-        totalAmount += price * item.quantity;
       }
-
-      order.items = newItems;
-      order.totalAmount = totalAmount;
+      const stockUpdate = await replaceOrderStock(order.items, validatedItems);
+      if (!stockUpdate.ok) {
+        return res.status(400).json({
+          success: false,
+          message: stockUpdate.message
+        });
+      }
+      order.items = validatedItems;
+      await recalculateOrderTotals(order, subtotal);
     }
 
     await order.save();
@@ -1121,7 +1479,7 @@ export const updateOrderByUser = async (req, res) => {
     // Optionally populate before sending response
     const updatedOrder = await Order.findById(order._id)
       .populate("items.productId", "productName productImgUrl productPrice")
-      .populate("userId", "name email");
+      .populate("userId", "username email");
 
     res.status(200).json({
       success: true,
@@ -1166,52 +1524,30 @@ export const updateOrderByAdmin = async (req, res) => {
       });
     }
 
-    // Allowed fields for user update
-    const allowedFields = ["shippingAddress", "paymentMethod", "items"];
-
     // Update shippingAddress or paymentMethod
     if (updates.shippingAddress) order.shippingAddress = updates.shippingAddress;
     if (updates.paymentMethod) order.paymentMethod = updates.paymentMethod;
 
     // Update items if provided
-    if (updates.items && Array.isArray(updates.items)) {
-      let totalAmount = 0;
-      const newItems = [];
-
-      for (const item of updates.items) {
-        const product = await Products.findById(item.productId)
-          .populate("category")
-          .populate("subCategory");
-
-        if (!product) {
-          return res.status(404).json({
+    if (updates.items !== undefined) {
+      const { errorStatus, errorMessage, validatedItems, subtotal } = await buildValidatedOrderItems(updates.items);
+      if (errorStatus) {
+        return res.status(errorStatus).json({
+          success: false,
+          message: errorMessage
+        });
+      }
+      if (order.orderStatus !== "Cancelled") {
+        const stockUpdate = await replaceOrderStock(order.items, validatedItems);
+        if (!stockUpdate.ok) {
+          return res.status(400).json({
             success: false,
-            message: `Product with ID ${item.productId} not found`
+            message: stockUpdate.message
           });
         }
-
-        // Calculate effective price
-        const price = (() => {
-          const prodDisc = Number(product.discountPercentage) || 0;
-          const subDisc = product.subCategory?.discountPercentage || 0;
-          const catDisc = product.category?.discountPercentage || 0;
-          const applied = prodDisc || subDisc || catDisc;
-          return +(product.productPrice * (1 - applied / 100)).toFixed(2);
-        })();
-
-        newItems.push({
-          productId: product._id,
-          quantity: item.quantity,
-          price,
-          name: product.productName,
-          image: product.productImgUrl || ""
-        });
-
-        totalAmount += price * item.quantity;
       }
-
-      order.items = newItems;
-      order.totalAmount = totalAmount;
+      order.items = validatedItems;
+      await recalculateOrderTotals(order, subtotal);
     }
 
     await order.save();
@@ -1219,7 +1555,7 @@ export const updateOrderByAdmin = async (req, res) => {
     // Optionally populate before sending response
     const updatedOrder = await Order.findById(order._id)
       .populate("items.productId", "productName productImgUrl productPrice")
-      .populate("userId", "name email");
+      .populate("userId", "username email");
 
     res.status(200).json({
       success: true,
@@ -1251,18 +1587,10 @@ export const deleteOrder = async (req, res) => {
       });
     }
 
-    if (order.orderStatus !== "Cancelled" && order.coupon && order.coupon.code && order.couponDiscount > 0) {
-      try {
-        const coupon = await Coupon.findOne({ code: order.coupon.code });
-        if (coupon) {
-          coupon.usedCount = Math.max(0, coupon.usedCount - 1);
-          if (Array.isArray(coupon.usedBy)) {
-            coupon.usedBy = coupon.usedBy.filter(u => u.orderId !== order.orderId);
-          }
-          await coupon.save();
-        }
-      } catch (couponErr) {
-        console.error("Warning: Error restoring coupon on deletion:", couponErr.message);
+    if (order.orderStatus !== "Cancelled") {
+      await restoreStock(order.items);
+      if (order.coupon && order.coupon.code && order.couponDiscount > 0) {
+        await rollbackCouponUsage(order.coupon.code, order.orderId);
       }
     }
 
@@ -1290,6 +1618,7 @@ export const createGuestOrder = async (req, res) => {
       paymentMethod,
       items,
       couponCode,
+      prescriptionId,
     } = req.body;
 
     if (!guestInfo || !guestInfo.name || !guestInfo.phone) {
@@ -1331,6 +1660,7 @@ export const createGuestOrder = async (req, res) => {
     };
 
     let subtotal = 0;
+    let requiresPrescription = false;
     const orderItems = [];
 
     for (const item of items) {
@@ -1346,6 +1676,13 @@ export const createGuestOrder = async (req, res) => {
         });
       }
 
+      if (prod.isAvailable === false || (prod.approvalStatus && prod.approvalStatus !== "approved")) {
+        return res.status(400).json({
+          success: false,
+          message: `Product '${prod.productName || prodId}' is not available for ordering`,
+        });
+      }
+
       if (prod.isCallForPrice) {
         return res.status(400).json({
           success: false,
@@ -1354,8 +1691,19 @@ export const createGuestOrder = async (req, res) => {
         });
       }
 
+      const qty = Number(item.quantity);
+      if (!Number.isInteger(qty) || qty < 1) {
+        return res.status(400).json({
+          success: false,
+          message: "Each item must have a positive integer quantity",
+        });
+      }
+
+      if (prod.prescriptionRequired) {
+        requiresPrescription = true;
+      }
+
       const price = computeEffectivePrice(prod);
-      const qty = Number(item.quantity) || 1;
 
       orderItems.push({
         productId: prod._id,
@@ -1380,11 +1728,12 @@ export const createGuestOrder = async (req, res) => {
     let appliedCouponData = { code: null, discountAmount: 0, discountType: null, discountValue: 0 };
     let couponDoc = null;
 
+    const guestIdentifier = guestInfo.phone.trim();
     if (couponCode) {
       const cleanCode = couponCode.toString().trim().toUpperCase();
       couponDoc = await Coupon.findOne({ code: cleanCode });
       if (couponDoc) {
-        const calc = calculateCouponDiscount(couponDoc, subtotal, null);
+        const calc = calculateCouponDiscount(couponDoc, subtotal, null, guestIdentifier);
         if (calc.valid) {
           couponDiscount = calc.discountAmount;
           appliedCouponData = {
@@ -1419,30 +1768,58 @@ export const createGuestOrder = async (req, res) => {
       country: shippingAddress.country || "Bangladesh",
     };
 
-    const order = await Order.create({
-      orderId: req.body.orderId || undefined,
+    const rxCheck = await validatePrescriptionForOrder({
+      requiresPrescription,
+      prescriptionId,
       userId: null,
-      isGuestOrder: true,
-      guestInfo: {
-        name: guestInfo.name.trim(),
-        email: guestInfo.email ? guestInfo.email.trim() : "",
-        phone: guestInfo.phone.trim(),
-      },
-      items: orderItems,
-      subtotal,
-      coupon: appliedCouponData,
-      couponDiscount,
-      deliveryCharge,
-      totalAmount: finalTotalAmount,
-      shippingAddress: normalizedAddress,
-      paymentMethod,
     });
+    if (!rxCheck.valid) {
+      return res.status(rxCheck.status).json({
+        success: false,
+        message: rxCheck.message,
+      });
+    }
+
+    const stockResult = await decrementStockAtomically(orderItems);
+    if (!stockResult.ok) {
+      return res.status(400).json({
+        success: false,
+        message: stockResult.message,
+      });
+    }
+
+    let order;
+    try {
+      order = await Order.create({
+        orderId: undefined,
+        userId: null,
+        isGuestOrder: true,
+        guestInfo: {
+          name: guestInfo.name.trim(),
+          email: guestInfo.email ? guestInfo.email.trim() : "",
+          phone: guestInfo.phone.trim(),
+        },
+        items: orderItems,
+        prescriptionId: rxCheck.prescriptionId,
+        subtotal,
+        coupon: appliedCouponData,
+        couponDiscount,
+        deliveryCharge,
+        totalAmount: finalTotalAmount,
+        shippingAddress: normalizedAddress,
+        paymentMethod,
+      });
+    } catch (createErr) {
+      await restoreStock(orderItems);
+      throw createErr;
+    }
 
     if (couponDoc && couponDiscount > 0) {
       try {
         couponDoc.usedCount += 1;
         couponDoc.usedBy.push({
           userId: null,
+          guestIdentifier,
           orderId: order.orderId,
           usedAt: new Date(),
         });
@@ -1461,6 +1838,10 @@ export const createGuestOrder = async (req, res) => {
         console.error("SSLCommerz initiation error in guest order:", sslErr);
         try {
           await Order.findByIdAndDelete(order._id);
+          await restoreStock(orderItems);
+          if (couponDoc && couponDiscount > 0) {
+            await rollbackCouponUsage(couponDoc.code, order.orderId);
+          }
         } catch (rollbackErr) {
           console.error("Failed to rollback guest order after SSLCommerz error:", rollbackErr.message);
         }
@@ -1521,6 +1902,33 @@ export const getOrderInvoice = async (req, res) => {
       });
     }
 
+    if (!req.admin) {
+      if (order.userId) {
+        const ownerId = (order.userId._id || order.userId).toString();
+        if (!req.user || !req.user._id) {
+          return res.status(401).json({
+            success: false,
+            message: "Authentication required to view this invoice",
+          });
+        }
+        if (ownerId !== req.user._id.toString()) {
+          return res.status(403).json({
+            success: false,
+            message: "Access denied: you do not own this order",
+          });
+        }
+      } else {
+        const providedPhone = (req.query.phone || req.headers['x-order-phone'] || '').toString().trim();
+        const orderPhone = (order.guestInfo?.phone || '').toString().trim();
+        if (!providedPhone || !orderPhone || providedPhone !== orderPhone) {
+          return res.status(403).json({
+            success: false,
+            message: "Phone verification required to access guest order invoice",
+          });
+        }
+      }
+    }
+
     const invoiceHtml = generateInvoiceHtml(order);
 
     if (format === 'html') {
@@ -1528,10 +1936,13 @@ export const getOrderInvoice = async (req, res) => {
       return res.status(200).send(invoiceHtml);
     }
 
+    const safeOrder = order.toObject();
+    delete safeOrder.deliveryOtp;
+
     return res.status(200).json({
       success: true,
       orderId: order.orderId,
-      order,
+      order: safeOrder,
       invoiceHtml,
     });
   } catch (error) {
@@ -1657,6 +2068,14 @@ export const getDeliveryCarriers = async (req, res) => {
  */
 export const handleDeliveryAppWebhook = async (req, res) => {
   try {
+    const authCheck = verifyDeliverySecret(req, ['x-webhook-secret', 'x-api-key']);
+    if (!authCheck.ok) {
+      return res.status(authCheck.status).json({
+        success: false,
+        message: authCheck.message,
+      });
+    }
+
     const result = await handleDeliveryWebhook(req.body);
     return res.status(200).json(result);
   } catch (error) {
@@ -1704,7 +2123,13 @@ export const getParcelTracking = async (req, res) => {
         deliveryStatus: order.deliveryPartner?.deliveryStatus || 'dispatched',
         dispatchedAt: order.deliveryPartner?.dispatchedAt || order.createdAt,
         estimatedDeliveryDate: order.deliveryDate || order.deliveryPartner?.estimatedDeliveryDate,
-        deliveryAddress: order.shippingAddress,
+        deliveryAddress: order.shippingAddress
+          ? {
+              city: order.shippingAddress.city || '',
+              state: order.shippingAddress.state || '',
+              country: order.shippingAddress.country || 'Bangladesh',
+            }
+          : null,
         deliveryOtpRequired: true,
       },
     });

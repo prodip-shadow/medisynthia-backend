@@ -6,11 +6,12 @@ import {
   sslPaymentCancel,
   sslPaymentIPN
 } from '../controllers/paymentController.js';
+import { optionalUserAuthentication } from '../middleware/isAuthentication.js';
 
 const router = express.Router();
 
 // Initialize SSLCommerz session for an existing order
-router.post('/sslcommerz/init/:orderId', initOrderPayment);
+router.post('/sslcommerz/init/:orderId', optionalUserAuthentication, initOrderPayment);
 
 // SSLCommerz payment gateway callbacks (SSLCommerz uses HTTP POST)
 router.post('/sslcommerz/success/:orderId', sslPaymentSuccess);

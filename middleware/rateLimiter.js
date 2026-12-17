@@ -4,16 +4,19 @@
  */
 
 const rateLimitStore = {};
+let limiterCounter = 0;
 
 /**
- * Simple rate limiter middleware
+ * Simple rate limiter middleware (scoped per limiter instance)
  * @param {number} maxAttempts - Maximum attempts allowed
  * @param {number} windowMs - Time window in milliseconds
  * @returns {function} Express middleware
  */
 export const createRateLimiter = (maxAttempts = 5, windowMs = 15 * 60 * 1000) => {
+  const scope = `ip:${++limiterCounter}`;
   return (req, res, next) => {
-    const key = req.ip || req.connection.remoteAddress;
+    const ip = req.ip || req.connection?.remoteAddress || 'unknown';
+    const key = `${scope}:${ip}`;
     const now = Date.now();
 
     // Initialize or get existing rate limit data
@@ -61,6 +64,7 @@ export const createRateLimiter = (maxAttempts = 5, windowMs = 15 * 60 * 1000) =>
  * @returns {function} Express middleware
  */
 export const createEmailRateLimiter = (maxAttempts = 3, windowMs = 3 * 60 * 1000) => {
+  const scope = `email:${++limiterCounter}`;
   return (req, res, next) => {
     const email = req.params.email || req.body.email;
     
@@ -71,7 +75,7 @@ export const createEmailRateLimiter = (maxAttempts = 3, windowMs = 3 * 60 * 1000
       });
     }
 
-    const key = `email:${email.toLowerCase()}`;
+    const key = `${scope}:${email.toLowerCase()}`;
     const now = Date.now();
 
     // Initialize or get existing rate limit data
@@ -117,6 +121,7 @@ export const createEmailRateLimiter = (maxAttempts = 3, windowMs = 3 * 60 * 1000
  * @returns {function} Express middleware
  */
 export const createResendVerificationLimiter = () => {
+  const scope = `resend:${++limiterCounter}`;
   return (req, res, next) => {
     const email = req.params.email || req.body.email;
     
@@ -127,7 +132,7 @@ export const createResendVerificationLimiter = () => {
       });
     }
 
-    const key = `resend:${email.toLowerCase()}`;
+    const key = `${scope}:${email.toLowerCase()}`;
     const now = Date.now();
     const windowMs = 2 * 60 * 1000; // 2 minutes
 
@@ -137,6 +142,7 @@ export const createResendVerificationLimiter = () => {
         lastAttempt: now,
         resetTime: now + windowMs
       };
+      return next();
     }
 
     const userData = rateLimitStore[key];

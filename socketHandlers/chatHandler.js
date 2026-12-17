@@ -1,5 +1,16 @@
+import mongoose from "mongoose";
 import Chat from "../models/chatModel.js";
+import { Admin } from "../models/adminModel.js";
 import { createNotificationHelper } from "../controllers/notificationController.js";
+
+const isAllowedRecipientForUser = async (receiverId) => {
+  const target = receiverId?.toString();
+  if (!target) return false;
+  if (target === "admin") return true;
+  if (!mongoose.Types.ObjectId.isValid(target)) return false;
+  const adminExists = await Admin.exists({ _id: target });
+  return Boolean(adminExists);
+};
 
 let globalIO = null;
 
@@ -51,27 +62,51 @@ const setupChatHandlers = (io) => {
   globalIO = io;
 
   io.on("connection", (socket) => {
+    if (!socket.user || !socket.user.id) {
+      socket.disconnect(true);
+      return;
+    }
+
+    // Automatically join authenticated user's own room (and 'admin' if admin)
+    socket.join(socket.user.id.toString());
+    if (socket.user.type === "admin") {
+      socket.join("admin");
+    }
+
     // Handle errors
     socket.on("error", (error) => {
       console.error("Socket error:", error);
     });
 
-    // User joins their personal channel
+    // User joins their personal channel (authorized only)
     socket.on("joinUser", (userId) => {
-      if (userId) {
-        socket.join(userId.toString());
+      if (!userId) return;
+      const requestedRoom = userId.toString();
 
-        // If this is an admin joining, also join the 'admin' room for receiving messages & notifications
-        if (userId === 'admin' || userId === 'super_admin') {
-          socket.join('admin');
+      if (requestedRoom === "admin" || requestedRoom === "super_admin") {
+        if (socket.user.type !== "admin") {
+          socket.emit("error", { message: "Unauthorized room access" });
+          return;
         }
+        socket.join("admin");
+        return;
+      }
+
+      if (socket.user.type === "admin" || socket.user.id.toString() === requestedRoom) {
+        socket.join(requestedRoom);
+      } else {
+        socket.emit("error", { message: "Unauthorized room access" });
       }
     });
 
-    // Handle live custom notification event from client
+    // Handle live custom notification event from client (admin only)
     socket.on("sendLiveNotification", async (data) => {
       try {
-        const { recipientId, recipientRole, title, message, type, link, metadata } = data;
+        if (socket.user.type !== "admin") {
+          socket.emit("error", { message: "Unauthorized: admin access required" });
+          return;
+        }
+        const { recipientId, recipientRole, title, message, type, link, metadata } = data || {};
         await broadcastLiveNotification({
           recipientId,
           recipientRole,
@@ -89,13 +124,23 @@ const setupChatHandlers = (io) => {
     // Send direct message to a specific user
     socket.on("sendDirectMessage", async (data) => {
       try {
-        const { senderId, receiverId, message, senderType } = data;
-        
-        if (!senderId || !receiverId) {
+        const senderId = socket.user.id.toString();
+        const senderType = socket.user.type === "admin" ? "admin" : "user";
+        const { receiverId, message } = data || {};
+
+        if (!receiverId) {
           return;
         }
 
-        if (!message) {
+        if (senderType !== "admin") {
+          const allowed = await isAllowedRecipientForUser(receiverId);
+          if (!allowed) {
+            socket.emit("error", { message: "Unauthorized: users can only message support admins" });
+            return;
+          }
+        }
+
+        if (!message || typeof message !== "string" || !message.trim()) {
           socket.emit("error", { message: "Message content is required" });
           return;
         }
@@ -103,45 +148,28 @@ const setupChatHandlers = (io) => {
         // Save message to database
         const chatMessage = new Chat({
           senderId,
-          receiverId,
+          receiverId: receiverId.toString(),
           message,
-          senderType: senderType || 'user',
+          senderType,
           timestamp: new Date()
         });
 
         await chatMessage.save();
 
-        // Emit to the receiver
-        io.to(receiverId.toString()).emit("receiveDirectMessage", {
+        const payload = {
           _id: chatMessage._id,
           senderId,
-          receiverId,
+          receiverId: receiverId.toString(),
           message,
           senderType,
           timestamp: chatMessage.timestamp
-        });
+        };
 
-        // Also emit to admin channel if message is being sent to "admin"
-        if (receiverId === 'admin') {
-          io.to('admin').emit("receiveDirectMessage", {
-            _id: chatMessage._id,
-            senderId,
-            receiverId,
-            message,
-            senderType,
-            timestamp: chatMessage.timestamp
-          });
-        }
+        // Emit to the receiver (when receiverId is 'admin', this emits once to the 'admin' room)
+        io.to(receiverId.toString()).emit("receiveDirectMessage", payload);
 
         // Also send back to sender for confirmation
-        socket.emit("messageSent", {
-          _id: chatMessage._id,
-          senderId,
-          receiverId,
-          message,
-          senderType,
-          timestamp: chatMessage.timestamp
-        });
+        socket.emit("messageSent", payload);
 
       } catch (error) {
         console.error("Error sending message:", error);
@@ -152,17 +180,27 @@ const setupChatHandlers = (io) => {
     // Handle file messages (for already uploaded files)
     socket.on("sendFileMessage", async (data) => {
       try {
-        const { senderId, receiverId, fileUrl, fileName, fileSize, fileType, senderType, message } = data;
-        
-        if (!senderId || !receiverId || !fileUrl) {
-          socket.emit("error", { message: "Sender, receiver and file URL are required" });
+        const senderId = socket.user.id.toString();
+        const senderType = socket.user.type === "admin" ? "admin" : "user";
+        const { receiverId, fileUrl, fileName, fileSize, fileType, message } = data || {};
+
+        if (!receiverId || !fileUrl) {
+          socket.emit("error", { message: "Receiver and file URL are required" });
           return;
+        }
+
+        if (senderType !== "admin") {
+          const allowed = await isAllowedRecipientForUser(receiverId);
+          if (!allowed) {
+            socket.emit("error", { message: "Unauthorized: users can only message support admins" });
+            return;
+          }
         }
 
         // Save file message to database
         const chatMessage = new Chat({
           senderId,
-          receiverId,
+          receiverId: receiverId.toString(),
           message: message || '',
           fileUrl,
           fileName,
@@ -174,11 +212,10 @@ const setupChatHandlers = (io) => {
 
         await chatMessage.save();
 
-        // Emit to the receiver
-        io.to(receiverId.toString()).emit("receiveDirectMessage", {
+        const payload = {
           _id: chatMessage._id,
           senderId,
-          receiverId,
+          receiverId: receiverId.toString(),
           message: chatMessage.message,
           fileUrl: chatMessage.fileUrl,
           fileName: chatMessage.fileName,
@@ -186,37 +223,13 @@ const setupChatHandlers = (io) => {
           fileType: chatMessage.fileType,
           senderType,
           timestamp: chatMessage.timestamp
-        });
+        };
 
-        // Also emit to admin channel if message is being sent to "admin"
-        if (receiverId === 'admin') {
-          io.to('admin').emit("receiveDirectMessage", {
-            _id: chatMessage._id,
-            senderId,
-            receiverId,
-            message: chatMessage.message,
-            fileUrl: chatMessage.fileUrl,
-            fileName: chatMessage.fileName,
-            fileSize: chatMessage.fileSize,
-            fileType: chatMessage.fileType,
-            senderType,
-            timestamp: chatMessage.timestamp
-          });
-        }
+        // Emit to the receiver (when receiverId is 'admin', this emits once to the 'admin' room)
+        io.to(receiverId.toString()).emit("receiveDirectMessage", payload);
 
         // Also send back to sender for confirmation
-        socket.emit("messageSent", {
-          _id: chatMessage._id,
-          senderId,
-          receiverId,
-          message: chatMessage.message,
-          fileUrl: chatMessage.fileUrl,
-          fileName: chatMessage.fileName,
-          fileSize: chatMessage.fileSize,
-          fileType: chatMessage.fileType,
-          senderType,
-          timestamp: chatMessage.timestamp
-        });
+        socket.emit("messageSent", payload);
 
       } catch (error) {
         console.error("Error sending file message:", error);

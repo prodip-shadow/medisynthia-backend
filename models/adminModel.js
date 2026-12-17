@@ -12,6 +12,8 @@ const adminSchema = new mongoose.Schema({
     token: { type: String, default: null },
     otp: { type: String, default: null },
     otpExpired: { type: Date, default: null },
+    resetPasswordToken: { type: String, default: null },
+    resetPasswordExpires: { type: Date, default: null },
     deleteOtp: { type: String, default: null },
     deleteOtpExpired: { type: Date, default: null },
 }, { timestamps: true });

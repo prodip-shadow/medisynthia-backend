@@ -15,7 +15,7 @@ export const initiateSslSession = async (order, customerOverride = {}) => {
     throw new Error('SSLCOMMERZ credentials (STORE_ID, STORE_PASSWORD) are not configured');
   }
 
-  const cusName = customerOverride.name || order.guestInfo?.name || order.userId?.name || 'Valued Customer';
+  const cusName = customerOverride.name || order.guestInfo?.name || order.userId?.username || 'Valued Customer';
   const cusEmail = customerOverride.email || order.guestInfo?.email || order.userId?.email || 'customer@medisynthia.com';
   const cusPhone = customerOverride.phone || order.guestInfo?.phone || order.userId?.phone || '01700000000';
   const cusStreet = order.shippingAddress?.street || 'Dhaka';
@@ -106,6 +106,22 @@ export const initOrderPayment = async (req, res) => {
       });
     }
 
+    if (order.userId) {
+      const ownerId = (order.userId._id || order.userId).toString();
+      if (!req.user || !req.user._id) {
+        return res.status(401).json({
+          success: false,
+          message: 'Authentication required to pay for this order',
+        });
+      }
+      if (ownerId !== req.user._id.toString()) {
+        return res.status(403).json({
+          success: false,
+          message: 'Access denied: you do not own this order',
+        });
+      }
+    }
+
     if (order.paymentStatus === 'completed') {
       return res.status(400).json({
         success: false,
@@ -129,44 +145,56 @@ export const initOrderPayment = async (req, res) => {
   }
 };
 
+// Helper to validate an SSLCommerz transaction against validationserverAPI.php
+async function validateSslCommerzTransaction(valId, order) {
+  const storeId = process.env.SSLCOMMERZ_STORE_ID;
+  const storePasswd = process.env.SSLCOMMERZ_STORE_PASSWORD;
+  const baseUrl = process.env.SSLCOMMERZ_BASE_URL || 'https://sandbox.sslcommerz.com';
+
+  if (!valId || !storeId || !storePasswd) {
+    return { isValid: false, validatedInfo: {} };
+  }
+
+  try {
+    const valUrl = `${baseUrl}/validator/api/validationserverAPI.php?val_id=${encodeURIComponent(valId)}&store_id=${encodeURIComponent(storeId)}&store_passwd=${encodeURIComponent(storePasswd)}&v=1&format=json`;
+    const valResponse = await axios.get(valUrl, { timeout: 20000 });
+    const data = valResponse.data || {};
+    const statusOk = data.status === 'VALID' || data.status === 'VALIDATED';
+    const tranIdOk = data.tran_id === order.orderId;
+    const paidAmount = Number(data.amount);
+    const expectedAmount = Number(order.totalAmount);
+    const amountOk = Number.isFinite(paidAmount) && Number.isFinite(expectedAmount) && paidAmount >= expectedAmount - 0.01;
+    const currencyOk = (data.currency || '').toUpperCase() === 'BDT';
+
+    if (statusOk && tranIdOk && amountOk && currencyOk) {
+      return { isValid: true, validatedInfo: data };
+    }
+    return { isValid: false, validatedInfo: data };
+  } catch (valErr) {
+    console.warn('SSLCommerz validation API error:', valErr.message);
+    return { isValid: false, validatedInfo: {} };
+  }
+}
+
 // SSLCommerz Success Callback (POST)
 export const sslPaymentSuccess = async (req, res) => {
   try {
     const { orderId } = req.params;
-    const paymentData = req.body || {};
+    const paymentData = req.body && Object.keys(req.body).length > 0 ? req.body : (req.query || {});
     const frontUrl = process.env.FRONT_URL || 'http://localhost:3000';
 
     const order = await Order.findOne({ orderId }).populate('userId');
     if (!order) {
-      const redirectUrl = `${frontUrl}/confirmation?orderId=${orderId}&payment=error&message=OrderNotFound`;
+      const redirectUrl = `${frontUrl}/confirmation?orderId=${encodeURIComponent(orderId || '')}&payment=error&message=OrderNotFound`;
       return renderRedirect(res, redirectUrl, 'Order not found');
     }
 
-    // Verify transaction with SSLCommerz validation API
-    const storeId = process.env.SSLCOMMERZ_STORE_ID;
-    const storePasswd = process.env.SSLCOMMERZ_STORE_PASSWORD;
-    const baseUrl = process.env.SSLCOMMERZ_BASE_URL || 'https://sandbox.sslcommerz.com';
-
-    let isValid = false;
-    let validatedInfo = {};
-
-    if (paymentData.val_id && storeId && storePasswd) {
-      try {
-        const valUrl = `${baseUrl}/validator/api/validationserverAPI.php?val_id=${paymentData.val_id}&store_id=${storeId}&store_passwd=${storePasswd}&v=1&format=json`;
-        const valResponse = await axios.get(valUrl, { timeout: 20000 });
-        if (valResponse.data?.status === 'VALID' || valResponse.data?.status === 'VALIDATED') {
-          isValid = true;
-          validatedInfo = valResponse.data;
-        }
-      } catch (valErr) {
-        console.warn('Validation API error, checking callback status:', valErr.message);
-      }
+    if (order.paymentStatus === 'completed') {
+      const redirectUrl = `${frontUrl}/confirmation?orderId=${order.orderId}&payment=success`;
+      return renderRedirect(res, redirectUrl, 'Payment successful! Redirecting to confirmation...');
     }
 
-    // Fallback verification from callback parameters
-    if (!isValid && (paymentData.status === 'VALID' || paymentData.status === 'VALIDATED')) {
-      isValid = true;
-    }
+    const { isValid, validatedInfo } = await validateSslCommerzTransaction(paymentData.val_id, order);
 
     if (isValid) {
       order.paymentStatus = 'completed';
@@ -227,26 +255,25 @@ export const sslPaymentSuccess = async (req, res) => {
   }
 };
 
-// SSLCommerz Failure Callback (POST)
+// SSLCommerz Failure Callback (POST / GET)
 export const sslPaymentFail = async (req, res) => {
   try {
     const { orderId } = req.params;
     const paymentData = req.body || {};
     const frontUrl = process.env.FRONT_URL || 'http://localhost:3000';
 
-    if (orderId) {
-      await Order.findOneAndUpdate(
-        { orderId },
-        {
-          $set: {
-            paymentStatus: 'failed',
-            paymentDetails: paymentData,
-          },
-        }
-      );
+    if (req.method === 'POST' && orderId) {
+      const order = await Order.findOne({ orderId, paymentStatus: { $ne: 'completed' } });
+      const tranMatches = paymentData.tran_id && paymentData.tran_id === order?.orderId;
+      const sessionMatches = paymentData.sessionkey && order?.sslSessionKey && paymentData.sessionkey === order.sslSessionKey;
+      if (order && (tranMatches || sessionMatches)) {
+        order.paymentStatus = 'failed';
+        order.paymentDetails = paymentData;
+        await order.save();
+      }
     }
 
-    const redirectUrl = `${frontUrl}/confirmation?orderId=${orderId || ''}&payment=failed&reason=${encodeURIComponent(paymentData.error || 'Payment failed')}`;
+    const redirectUrl = `${frontUrl}/confirmation?orderId=${encodeURIComponent(orderId || '')}&payment=failed&reason=${encodeURIComponent(paymentData.error || 'Payment failed')}`;
     return renderRedirect(res, redirectUrl, 'Payment was unsuccessful. Redirecting...');
   } catch (error) {
     console.error('Error in sslPaymentFail:', error);
@@ -255,25 +282,25 @@ export const sslPaymentFail = async (req, res) => {
   }
 };
 
-// SSLCommerz Cancel Callback (POST)
+// SSLCommerz Cancel Callback (POST / GET)
 export const sslPaymentCancel = async (req, res) => {
   try {
     const { orderId } = req.params;
+    const paymentData = req.body || {};
     const frontUrl = process.env.FRONT_URL || 'http://localhost:3000';
 
-    if (orderId) {
-      await Order.findOneAndUpdate(
-        { orderId },
-        {
-          $set: {
-            paymentStatus: 'failed',
-            paymentDetails: req.body || {},
-          },
-        }
-      );
+    if (req.method === 'POST' && orderId) {
+      const order = await Order.findOne({ orderId, paymentStatus: { $ne: 'completed' } });
+      const tranMatches = paymentData.tran_id && paymentData.tran_id === order?.orderId;
+      const sessionMatches = paymentData.sessionkey && order?.sslSessionKey && paymentData.sessionkey === order.sslSessionKey;
+      if (order && (tranMatches || sessionMatches)) {
+        order.paymentStatus = 'failed';
+        order.paymentDetails = paymentData;
+        await order.save();
+      }
     }
 
-    const redirectUrl = `${frontUrl}/confirmation?orderId=${orderId || ''}&payment=cancelled`;
+    const redirectUrl = `${frontUrl}/confirmation?orderId=${encodeURIComponent(orderId || '')}&payment=cancelled`;
     return renderRedirect(res, redirectUrl, 'Payment cancelled. Redirecting...');
   } catch (error) {
     console.error('Error in sslPaymentCancel:', error);
@@ -286,7 +313,7 @@ export const sslPaymentCancel = async (req, res) => {
 export const sslPaymentIPN = async (req, res) => {
   try {
     const paymentData = req.body || {};
-    const { tran_id, val_id, status } = paymentData;
+    const { tran_id, val_id } = paymentData;
 
     if (!tran_id || !val_id) {
       return res.status(400).json({ success: false, message: 'Invalid IPN payload' });
@@ -297,17 +324,24 @@ export const sslPaymentIPN = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Order not found' });
     }
 
-    if (status === 'VALID' || status === 'VALIDATED') {
-      order.paymentStatus = 'completed';
-      if (order.orderStatus === 'Pending') order.orderStatus = 'Confirmed';
-      order.transactionId = paymentData.bank_tran_id || val_id;
-      order.bankTranId = paymentData.bank_tran_id || null;
-      order.cardType = paymentData.card_type || null;
-      order.cardBrand = paymentData.card_brand || null;
-      order.paidAt = new Date();
-      order.paymentDetails = paymentData;
-      await order.save();
+    if (order.paymentStatus === 'completed') {
+      return res.status(200).json({ success: true, message: 'IPN already processed' });
     }
+
+    const { isValid, validatedInfo } = await validateSslCommerzTransaction(val_id, order);
+    if (!isValid) {
+      return res.status(400).json({ success: false, message: 'IPN validation failed' });
+    }
+
+    order.paymentStatus = 'completed';
+    if (order.orderStatus === 'Pending') order.orderStatus = 'Confirmed';
+    order.transactionId = validatedInfo.bank_tran_id || paymentData.bank_tran_id || val_id;
+    order.bankTranId = validatedInfo.bank_tran_id || paymentData.bank_tran_id || null;
+    order.cardType = validatedInfo.card_type || paymentData.card_type || null;
+    order.cardBrand = validatedInfo.card_brand || paymentData.card_brand || null;
+    order.paidAt = new Date();
+    order.paymentDetails = { ...paymentData, ...validatedInfo };
+    await order.save();
 
     return res.status(200).json({ success: true, message: 'IPN handled successfully' });
   } catch (error) {
@@ -316,18 +350,31 @@ export const sslPaymentIPN = async (req, res) => {
   }
 };
 
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 // Helper to safely render an HTML redirect response
 function renderRedirect(res, url, message) {
+  const safeUrl = escapeHtml(url);
+  const safeMessage = escapeHtml(message);
+  const safeJsUrl = JSON.stringify(String(url ?? '')).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
+
   res.set('Content-Type', 'text/html');
   return res.send(`
     <!DOCTYPE html>
     <html lang="en">
       <head>
         <meta charset="UTF-8">
-        <meta http-equiv="refresh" content="0;url=${url}">
+        <meta http-equiv="refresh" content="0;url=${safeUrl}">
         <title>Redirecting...</title>
         <script>
-          window.location.replace(${JSON.stringify(url)});
+          window.location.replace(${safeJsUrl});
         </script>
         <style>
           body {
@@ -371,8 +418,8 @@ function renderRedirect(res, url, message) {
       <body>
         <div class="card">
           <div class="spinner"></div>
-          <p>${message}</p>
-          <a href="${url}">Click here if not redirected automatically</a>
+          <p>${safeMessage}</p>
+          <a href="${safeUrl}">Click here if not redirected automatically</a>
         </div>
       </body>
     </html>

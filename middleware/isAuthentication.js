@@ -3,9 +3,21 @@ import dotenv from 'dotenv';
 import { User } from '../models/userModel.js';
 import { Admin } from '../models/adminModel.js';
 import { Retailer } from '../models/retailerModel.js';
-import { isTokenBlacklisted } from '../utils/tokenBlacklist.js';
-import { logoutUser } from '../controllers/userController.js';
+import { isTokenBlacklisted, blacklistToken } from '../utils/tokenBlacklist.js';
+import { Session } from '../models/sessionModel.js';
 dotenv.config();
+
+const revokeBlockedUserSession = async (userId, token) => {
+  try {
+    if (token) {
+      await blacklistToken(token, 'access', userId);
+    }
+    await Session.deleteMany({ userId });
+    await User.findByIdAndUpdate(userId, { isLoggedIn: false });
+  } catch (err) {
+    console.error('Error revoking blocked user session:', err);
+  }
+};
 export const userAuthentication = async (req, res, next) => {
   try {
     const authHeader = req.headers.authorization;
@@ -44,6 +56,13 @@ export const userAuthentication = async (req, res, next) => {
       });
     }
 
+    if (decoded.tokenType && decoded.tokenType !== "user") {
+      return res.status(403).json({
+        success: false,
+        message: "Invalid token type for user authentication",
+      });
+    }
+
     const user = await User.findById(decoded.id);
     if (!user) {
       return res.status(404).json({
@@ -52,12 +71,12 @@ export const userAuthentication = async (req, res, next) => {
       });
     }
 
-    if(user.isBlocked){
-      await logoutUser(req,res);
+    if (user.isBlocked) {
+      await revokeBlockedUserSession(user._id, token);
       return res.status(403).json({
-        success:false,
-        message:"Your account is blocked!"
-      })
+        success: false,
+        message: "Your account is blocked!",
+      });
     }
     req.user = user;
     next();
@@ -108,24 +127,40 @@ export const adminAuthentication = async (req, res, next) => {
       });
     }
 
-    
-    let admin = await Admin.findById(decoded.id);
-    
-    // If not found in Admin collection, check User collection (admin might use user account)
-    if (!admin) {
-      admin = await User.findById(decoded.id);
-      if (!admin) {
-        return res.status(404).json({
-          success: false,
-          message: "Admin not found",
-        });
-      }
-    }
-    if(admin.isBlocked){
+    if (decoded.tokenType && decoded.tokenType !== "admin") {
       return res.status(403).json({
-        success:false,
-        message:"Your account is blocked!"
-      })
+        success: false,
+        message: "Invalid token type for admin authentication",
+      });
+    }
+
+    const admin = await Admin.findById(decoded.id);
+    if (!admin) {
+      return res.status(401).json({
+        success: false,
+        message: "Admin not found",
+      });
+    }
+
+    if (!admin.isVerified) {
+      return res.status(403).json({
+        success: false,
+        message: "Admin account is not verified",
+      });
+    }
+
+    if (!['admin', 'super_admin'].includes(admin.role)) {
+      return res.status(403).json({
+        success: false,
+        message: "Access denied. Admin privileges required.",
+      });
+    }
+
+    if (admin.isBlocked) {
+      return res.status(403).json({
+        success: false,
+        message: "Your account is blocked!",
+      });
     }
 
     req.admin = admin._id;
@@ -177,11 +212,43 @@ export const userOrAdminAuthentication = async (req, res, next) => {
       });
     }
 
-    let account = await Admin.findById(decoded.id);
-    let role = account?.role || "admin";
-    if (!account) {
+    if (decoded.tokenType && !["user", "admin"].includes(decoded.tokenType)) {
+      return res.status(403).json({
+        success: false,
+        message: "Invalid token type",
+      });
+    }
+
+    let account = null;
+    let role = null;
+    if (decoded.tokenType === "admin") {
+      account = await Admin.findById(decoded.id);
+      if (account) {
+        if (!account.isVerified || !['admin', 'super_admin'].includes(account.role)) {
+          return res.status(403).json({
+            success: false,
+            message: "Admin account is not verified or lacks privileges",
+          });
+        }
+        role = account.role;
+      }
+    } else if (decoded.tokenType === "user") {
       account = await User.findById(decoded.id);
       role = "user";
+    } else {
+      account = await Admin.findById(decoded.id);
+      if (account) {
+        if (!account.isVerified || !['admin', 'super_admin'].includes(account.role)) {
+          return res.status(403).json({
+            success: false,
+            message: "Admin account is not verified or lacks privileges",
+          });
+        }
+        role = account.role;
+      } else {
+        account = await User.findById(decoded.id);
+        role = "user";
+      }
     }
 
     if (!account) {
@@ -265,6 +332,10 @@ export const optionalUserAuthentication = async (req, res, next) => {
     }
     try {
       const decoded = jwt.verify(token, process.env.SECRET_KEY);
+      if (decoded.tokenType && decoded.tokenType !== "user") {
+        req.user = null;
+        return next();
+      }
       const user = await User.findById(decoded.id);
       if (user && !user.isBlocked) {
         req.user = user;

@@ -10,7 +10,7 @@ const uploadCategoryFields = uploadCategoryImage.fields([
   { name: "banner", maxCount: 1 },
 ]);
 
-router.post("/", uploadCategoryFields, addCategory);
+router.post("/", adminAuthentication, uploadCategoryFields, addCategory);
 router.get("/", getCategory);
 router.get("/slug/:slug", getCategoryBySlug);
 router.get("/admin/", adminAuthentication, getCategory);

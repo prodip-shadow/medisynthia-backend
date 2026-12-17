@@ -1,5 +1,5 @@
 import express from "express";
-import { adminAuthentication, userAuthentication } from "../middleware/isAuthentication.js";
+import { adminAuthentication, optionalUserAuthentication } from "../middleware/isAuthentication.js";
 import {
   createContact,
   getAllContacts,
@@ -11,8 +11,8 @@ import {
 
 const router = express.Router();
 
-// Protected route - User must be logged in to submit contact form
-router.post("/contact", userAuthentication, createContact);
+// Public/Authenticated route - Guests or logged-in users can submit contact form
+router.post("/contact", optionalUserAuthentication, createContact);
 
 // Protected routes - Admin only
 // IMPORTANT: More specific routes must come BEFORE generic routes

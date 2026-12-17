@@ -83,6 +83,13 @@ export const updatePrescription = async (req, res) => {
       return res.status(404).json({ success: false, message: "Prescription not found" });
     }
 
+    const requesterId = (req.user?._id || req.user?.id)?.toString();
+    const isAdmin = Boolean(req.admin) || ['admin', 'super_admin'].includes(req.user?.role);
+    if (!isAdmin && (!requesterId || prescription.userId?.toString() !== requesterId)) {
+      cleanupLocalFile(file);
+      return res.status(403).json({ success: false, message: "Not authorized to update this prescription" });
+    }
+
     // Delete old file if new one is uploaded
     if (file) {
       const oldUrl = prescription.prescriptionUrl;
@@ -130,12 +137,22 @@ export const deletePrescription = async (req, res) => {
       return res.status(404).json({ success: false, message: "Prescription not found" });
     }
 
-    // Delete file
+    const requesterId = (req.user?._id || req.user?.id)?.toString();
+    const isAdmin = Boolean(req.admin) || ['admin', 'super_admin'].includes(req.user?.role);
+    if (!isAdmin && (!requesterId || prescription.userId?.toString() !== requesterId)) {
+      return res.status(403).json({ success: false, message: "Not authorized to delete this prescription" });
+    }
+
+    // Delete file (local or Cloudinary)
     if (prescription.prescriptionUrl) {
-      const fileName = path.basename(prescription.prescriptionUrl);
-      const filePath = path.join(PRESCRIPTION_DIR, fileName);
-      if (fs.existsSync(filePath)) {
-        fs.unlinkSync(filePath);
+      if (prescription.prescriptionUrl.startsWith("/uploads/")) {
+        const fileName = path.basename(prescription.prescriptionUrl);
+        const filePath = path.join(PRESCRIPTION_DIR, fileName);
+        if (fs.existsSync(filePath)) {
+          fs.unlinkSync(filePath);
+        }
+      } else {
+        await deleteFromCloudinary(prescription.prescriptionUrl);
       }
     }
 
@@ -150,16 +167,49 @@ export const deletePrescription = async (req, res) => {
   }
 };
 
+// Get prescriptions for the authenticated user
+export const getUserPrescriptions = async (req, res) => {
+  try {
+    const userId = req.user?._id || req.user?.id;
+    if (!userId) {
+      return res.status(401).json({ success: false, message: "Unauthorized" });
+    }
+
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 10));
+    const skip = (page - 1) * limit;
+
+    const filter = { userId };
+    const prescriptions = await Prescription.find(filter)
+      .populate("userId", "username email phone photoURL")
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limit);
+
+    const total = await Prescription.countDocuments(filter);
+
+    res.status(200).json({
+      success: true,
+      currentPage: page,
+      totalPages: Math.ceil(total / limit),
+      totalItems: total,
+      prescriptions,
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
 //  Get all prescriptions with pagination (Admin only)
 export const getAllPrescriptions = async (req, res) => {
   try {
     // page=1&limit=10
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 10;
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 10));
     const skip = (page - 1) * limit;
 
     const prescriptions = await Prescription.find()
-      .populate("userId", "username email phone")
+      .populate("userId", "username email phone photoURL")
       .sort({ createdAt: -1 }) // newest first
       .skip(skip)
       .limit(limit);
@@ -208,7 +258,7 @@ export const getPrescriptionById = async (req, res) => {
       return res.status(400).json({ success: false, message: "Prescription ID is required" });
     }
 
-    const prescription = await Prescription.findById(id).populate('userId', 'username email phone profilePicture');
+    const prescription = await Prescription.findById(id).populate('userId', 'username email phone photoURL');
     
     if (!prescription) {
       return res.status(404).json({ success: false, message: "Prescription not found" });
@@ -228,7 +278,7 @@ export const getPrescriptionById = async (req, res) => {
 export const updatePrescriptionStatus = async (req, res) => {
   try {
     const { id } = req.params;
-    const { status } = req.body;
+    const { status, reviewNotes, rejectionReason } = req.body;
 
     if (!id) {
       return res.status(400).json({ success: false, message: "Prescription ID is required" });
@@ -247,14 +297,50 @@ export const updatePrescriptionStatus = async (req, res) => {
       });
     }
 
+    const updateData = { status };
+    if (reviewNotes !== undefined) {
+      updateData.reviewNotes = String(reviewNotes).trim();
+    }
+    if (rejectionReason !== undefined) {
+      updateData.rejectionReason = String(rejectionReason).trim();
+    }
+
     const prescription = await Prescription.findByIdAndUpdate(
       id,
-      { status },
+      updateData,
       { new: true }
-    ).populate('userId', 'name email phone profilePicture');
+    ).populate('userId', 'username email phone photoURL');
 
     if (!prescription) {
       return res.status(404).json({ success: false, message: "Prescription not found" });
+    }
+
+    if (status === 'Approved' || status === 'Rejected') {
+      const targetUserId = prescription.userId?._id || prescription.userId;
+      const reasonText =
+        status === 'Rejected' && (rejectionReason || reviewNotes)
+          ? ` Reason: ${(rejectionReason || reviewNotes).toString().trim()}`
+          : reviewNotes
+            ? ` Note: ${reviewNotes.toString().trim()}`
+            : '';
+      try {
+        await broadcastLiveNotification({
+          recipientId: targetUserId,
+          recipientRole: "user",
+          title: status === 'Approved' ? "Prescription Approved" : "Prescription Rejected",
+          message: `Your prescription has been ${status.toLowerCase()}.${reasonText}`,
+          type: "prescription_status",
+          link: "/profile",
+          metadata: {
+            prescriptionId: prescription._id,
+            status,
+            reviewNotes: reviewNotes ? String(reviewNotes).trim() : "",
+            rejectionReason: rejectionReason ? String(rejectionReason).trim() : "",
+          },
+        });
+      } catch (notifErr) {
+        console.error("Live notification error on prescription status update:", notifErr);
+      }
     }
 
     res.status(200).json({
@@ -287,20 +373,24 @@ export const deletePrescriptionsBeforeDate = async (req, res) => {
     });
 
     // Delete files if exist
-    prescriptions.forEach(prescription => {
+    for (const prescription of prescriptions) {
       const url = prescription.prescriptionUrl || prescription.fileUrl;
       if (url) {
-        const fileName = path.basename(url);
-        const filePath = path.join(PRESCRIPTION_DIR, fileName);
-        if (fs.existsSync(filePath)) {
-          try {
-            fs.unlinkSync(filePath);
-          } catch (fileErr) {
-            console.warn(`Could not delete file: ${filePath}`, fileErr.message);
+        if (url.startsWith("/uploads/")) {
+          const fileName = path.basename(url);
+          const filePath = path.join(PRESCRIPTION_DIR, fileName);
+          if (fs.existsSync(filePath)) {
+            try {
+              fs.unlinkSync(filePath);
+            } catch (fileErr) {
+              console.warn(`Could not delete file: ${filePath}`, fileErr.message);
+            }
           }
+        } else {
+          await deleteFromCloudinary(url);
         }
       }
-    });
+    }
 
     // Delete prescription documents
     await Prescription.deleteMany({ _id: { $in: prescriptions.map(p => p._id) } });

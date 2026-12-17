@@ -6,6 +6,100 @@ import { Admin } from '../models/adminModel.js';
 import { broadcastLiveNotification } from '../socketHandlers/chatHandler.js';
 import '../models/userModel.js';
 
+const validateRequisitionItems = (items) => {
+  const validated = [];
+  for (const item of items) {
+    const qty = Number(item.quantityRequired);
+    if (!item.medicineName || !item.medicineName.trim() || !Number.isInteger(qty) || qty < 1) {
+      return {
+        error: 'Each item must have a medicineName and a positive integer quantityRequired',
+      };
+    }
+    validated.push({
+      medicineName: item.medicineName.trim(),
+      genericName: item.genericName ? item.genericName.trim() : '',
+      strength: item.strength ? item.strength.trim() : '',
+      quantityRequired: qty,
+      unit: item.unit ? item.unit.trim() : 'box',
+      urgency: ['normal', 'urgent', 'emergency'].includes(item.urgency) ? item.urgency : 'normal',
+      notes: item.notes ? item.notes.trim() : '',
+    });
+  }
+  return { items: validated };
+};
+
+const validateAndFormatSuppliedItems = (items, requisitionItems = []) => {
+  const allowedNames = new Set(
+    requisitionItems.map((ri) => (ri.medicineName || '').trim().toLowerCase())
+  );
+  const formattedSuppliedItems = [];
+  let totalFulfillmentAmount = 0;
+
+  for (const item of items) {
+    if (item.isConfirmed === false) continue;
+    const rawQty = item.quantitySupplied;
+    if (rawQty === undefined || rawQty === null || rawQty === '' || Number(rawQty) === 0) {
+      continue;
+    }
+
+    const qty = Number(rawQty);
+    if (!Number.isInteger(qty) || qty < 1) {
+      return { error: 'Supplied quantity must be a positive integer' };
+    }
+
+    const unitPrice = item.unitPrice === undefined || item.unitPrice === '' ? 0 : Number(item.unitPrice);
+    if (isNaN(unitPrice) || unitPrice < 0) {
+      return { error: 'Unit price must be a non-negative number' };
+    }
+
+    const medName = (item.medicineName || '').trim();
+    if (!medName || !allowedNames.has(medName.toLowerCase())) {
+      return { error: `Supplied medicine "${medName || 'Unknown'}" is not in the requisition` };
+    }
+
+    const total = +(qty * unitPrice).toFixed(2);
+    totalFulfillmentAmount += total;
+    formattedSuppliedItems.push({
+      medicineName: medName,
+      quantitySupplied: qty,
+      unitPrice,
+      totalPrice: total,
+      isConfirmed: true,
+    });
+  }
+
+  if (formattedSuppliedItems.length === 0) {
+    return { error: 'Please checkmark and provide quantities for at least one medicine' };
+  }
+
+  return { formattedSuppliedItems, totalFulfillmentAmount };
+};
+
+const recalculateRequisitionStatus = (requisition) => {
+  const activeFulfillments = (requisition.fulfillments || []).filter((f) =>
+    ['confirmed', 'ready_for_pickup', 'dispatched', 'received'].includes(f.deliveryStatus)
+  );
+  if (activeFulfillments.length === 0) {
+    requisition.status = 'open';
+    return;
+  }
+
+  const suppliedByMedicine = new Map();
+  for (const f of activeFulfillments) {
+    for (const fi of f.items || []) {
+      const key = (fi.medicineName || '').trim().toLowerCase();
+      suppliedByMedicine.set(key, (suppliedByMedicine.get(key) || 0) + (Number(fi.quantitySupplied) || 0));
+    }
+  }
+
+  const allFulfilled = (requisition.items || []).every((reqItem) => {
+    const key = (reqItem.medicineName || '').trim().toLowerCase();
+    return (suppliedByMedicine.get(key) || 0) >= Number(reqItem.quantityRequired || 0);
+  });
+
+  requisition.status = allFulfilled ? 'fulfilled' : 'partially_fulfilled';
+};
+
 /**
  * 1. Store Owner creates a new medicine requisition (চাহিদা তালিকা তৈরি)
  */
@@ -38,20 +132,14 @@ export const createRequisition = async (req, res) => {
     }
 
     // Validate items
-    const validatedItems = items.map((item) => {
-      if (!item.medicineName || !item.quantityRequired) {
-        throw new Error('Each item must have a medicineName and quantityRequired');
-      }
-      return {
-        medicineName: item.medicineName.trim(),
-        genericName: item.genericName ? item.genericName.trim() : '',
-        strength: item.strength ? item.strength.trim() : '',
-        quantityRequired: Number(item.quantityRequired),
-        unit: item.unit ? item.unit.trim() : 'box',
-        urgency: ['normal', 'urgent', 'emergency'].includes(item.urgency) ? item.urgency : 'normal',
-        notes: item.notes ? item.notes.trim() : '',
-      };
-    });
+    const itemValidation = validateRequisitionItems(items);
+    if (itemValidation.error) {
+      return res.status(400).json({
+        success: false,
+        message: itemValidation.error,
+      });
+    }
+    const validatedItems = itemValidation.items;
 
     let resolvedTargetStore = null;
     if (validTargetType === 'retailer') {
@@ -209,11 +297,12 @@ export const getOpenRequisitionsFeed = async (req, res) => {
     }
 
     if (search) {
+      const escapedSearch = String(search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       filter.$and = filter.$and || [];
       filter.$and.push({
         $or: [
-          { 'items.medicineName': { $regex: search, $options: 'i' } },
-          { 'items.genericName': { $regex: search, $options: 'i' } },
+          { 'items.medicineName': { $regex: escapedSearch, $options: 'i' } },
+          { 'items.genericName': { $regex: escapedSearch, $options: 'i' } },
         ],
       });
     }
@@ -411,30 +500,15 @@ export const fulfillRequisition = async (req, res) => {
       });
     }
 
-    // Filter confirmed items
-    const confirmedItems = items.filter((item) => item.isConfirmed !== false && Number(item.quantitySupplied) > 0);
-    if (confirmedItems.length === 0) {
+    // Validate and format supplied items
+    const supplyValidation = validateAndFormatSuppliedItems(items, requisition.items);
+    if (supplyValidation.error) {
       return res.status(400).json({
         success: false,
-        message: 'Please checkmark and provide quantities for at least one medicine',
+        message: supplyValidation.error,
       });
     }
-
-    let totalFulfillmentAmount = 0;
-    const formattedSuppliedItems = confirmedItems.map((item) => {
-      const qty = Number(item.quantitySupplied);
-      const unitPrice = Number(item.unitPrice) || 0;
-      const total = +(qty * unitPrice).toFixed(2);
-      totalFulfillmentAmount += total;
-
-      return {
-        medicineName: item.medicineName,
-        quantitySupplied: qty,
-        unitPrice,
-        totalPrice: total,
-        isConfirmed: true,
-      };
-    });
+    const { formattedSuppliedItems, totalFulfillmentAmount } = supplyValidation;
 
     // Generate unique Invoice Number (e.g. INV-261014-9821)
     const timestamp = Date.now().toString().slice(-6);
@@ -457,21 +531,7 @@ export const fulfillRequisition = async (req, res) => {
     requisition.fulfillments.push(newFulfillment);
 
     // Recalculate requisition status (only confirmed/active fulfillments count toward fulfilled)
-    const activeFulfillments = requisition.fulfillments.filter((f) =>
-      ['confirmed', 'ready_for_pickup', 'dispatched', 'received'].includes(f.deliveryStatus)
-    );
-    const totalRequiredCount = requisition.items.reduce((sum, item) => sum + item.quantityRequired, 0);
-    const totalSuppliedSoFar = activeFulfillments.reduce((sum, f) => {
-      return sum + f.items.reduce((fSum, item) => fSum + item.quantitySupplied, 0);
-    }, 0);
-
-    if (activeFulfillments.length === 0) {
-      requisition.status = 'open';
-    } else if (totalSuppliedSoFar >= totalRequiredCount) {
-      requisition.status = 'fulfilled';
-    } else {
-      requisition.status = 'partially_fulfilled';
-    }
+    recalculateRequisitionStatus(requisition);
 
     await requisition.save();
 
@@ -541,6 +601,20 @@ export const getChallanDetails = async (req, res) => {
         success: false,
         message: 'Fulfillment challan not found',
       });
+    }
+
+    if (!req.admin) {
+      const retailer = req.user?._id ? await Retailer.findOne({ userId: req.user._id }) : null;
+      const reqStoreId = (requisition.requestingStore?._id || requisition.requestingStore)?.toString();
+      const supStoreId = (fulfillment.supplyingStore?._id || fulfillment.supplyingStore)?.toString();
+      const retailerId = retailer?._id?.toString();
+
+      if (!retailerId || (retailerId !== reqStoreId && retailerId !== supStoreId)) {
+        return res.status(403).json({
+          success: false,
+          message: 'Unauthorized to view this challan',
+        });
+      }
     }
 
     // Determine supplying store info:
@@ -632,6 +706,37 @@ export const updateChallanDeliveryStatus = async (req, res) => {
         success: false,
         message: 'Fulfillment challan not found',
       });
+    }
+
+    if (!req.admin) {
+      const retailer = req.user?._id ? await Retailer.findOne({ userId: req.user._id }) : null;
+      const reqStoreId = (requisition.requestingStore?._id || requisition.requestingStore)?.toString();
+      const supStoreId = (fulfillment.supplyingStore?._id || fulfillment.supplyingStore)?.toString();
+      const retailerId = retailer?._id?.toString();
+
+      const isRequestingStore = Boolean(retailerId && reqStoreId && retailerId === reqStoreId);
+      const isSupplyingStore = Boolean(retailerId && supStoreId && retailerId === supStoreId);
+
+      if (!isRequestingStore && !isSupplyingStore) {
+        return res.status(403).json({
+          success: false,
+          message: 'Unauthorized to update this challan',
+        });
+      }
+
+      if (isSupplyingStore && !isRequestingStore && !['ready_for_pickup', 'dispatched'].includes(deliveryStatus)) {
+        return res.status(403).json({
+          success: false,
+          message: 'Supplying store can only mark challan as ready_for_pickup or dispatched',
+        });
+      }
+
+      if (isRequestingStore && !isSupplyingStore && !['confirmed', 'rejected', 'received'].includes(deliveryStatus)) {
+        return res.status(403).json({
+          success: false,
+          message: 'Requesting store can only mark challan as confirmed, rejected, or received',
+        });
+      }
     }
 
     if (
@@ -885,14 +990,15 @@ export const fulfillRequisitionByAdmin = async (req, res) => {
       });
     }
 
-    // Filter confirmed items
-    const confirmedItems = items.filter((item) => item.isConfirmed !== false && Number(item.quantitySupplied) > 0);
-    if (confirmedItems.length === 0) {
+    // Validate and format supplied items
+    const supplyValidation = validateAndFormatSuppliedItems(items, requisition.items);
+    if (supplyValidation.error) {
       return res.status(400).json({
         success: false,
-        message: 'Please checkmark and provide quantities for at least one medicine',
+        message: supplyValidation.error,
       });
     }
+    const { formattedSuppliedItems, totalFulfillmentAmount } = supplyValidation;
 
     let supplyingRetailer = null;
     let supplyingStoreName = 'MediSynthia Central Supply (Admin Depot)';
@@ -902,22 +1008,6 @@ export const fulfillRequisitionByAdmin = async (req, res) => {
         supplyingStoreName = supplyingRetailer.storeName;
       }
     }
-
-    let totalFulfillmentAmount = 0;
-    const formattedSuppliedItems = confirmedItems.map((item) => {
-      const qty = Number(item.quantitySupplied);
-      const unitPrice = Number(item.unitPrice) || 0;
-      const total = +(qty * unitPrice).toFixed(2);
-      totalFulfillmentAmount += total;
-
-      return {
-        medicineName: item.medicineName,
-        quantitySupplied: qty,
-        unitPrice,
-        totalPrice: total,
-        isConfirmed: true,
-      };
-    });
 
     const timestamp = Date.now().toString().slice(-6);
     const random = Math.floor(1000 + Math.random() * 9000);
@@ -942,21 +1032,7 @@ export const fulfillRequisitionByAdmin = async (req, res) => {
     requisition.fulfillments.push(newFulfillment);
 
     // Recalculate requisition status (only confirmed/active fulfillments count)
-    const activeFulfillments = requisition.fulfillments.filter((f) =>
-      ['confirmed', 'ready_for_pickup', 'dispatched', 'received'].includes(f.deliveryStatus)
-    );
-    const totalRequiredCount = requisition.items.reduce((sum, item) => sum + item.quantityRequired, 0);
-    const totalSuppliedSoFar = activeFulfillments.reduce((sum, f) => {
-      return sum + f.items.reduce((fSum, item) => fSum + item.quantitySupplied, 0);
-    }, 0);
-
-    if (activeFulfillments.length === 0) {
-      requisition.status = 'open';
-    } else if (totalSuppliedSoFar >= totalRequiredCount) {
-      requisition.status = 'fulfilled';
-    } else {
-      requisition.status = 'partially_fulfilled';
-    }
+    recalculateRequisitionStatus(requisition);
 
     await requisition.save();
 
@@ -1056,17 +1132,29 @@ export const updateRequisition = async (req, res) => {
         });
       }
 
-      // Check if fulfillments already exist
+      const itemValidation = validateRequisitionItems(items);
+      if (itemValidation.error) {
+        return res.status(400).json({
+          success: false,
+          message: itemValidation.error,
+        });
+      }
+      const validatedItems = itemValidation.items;
+
+      // Check if fulfillments already exist (exclude rejected fulfillments)
       if (requisition.fulfillments && requisition.fulfillments.length > 0) {
-        for (const it of items) {
-          const suppliedTotal = requisition.fulfillments.reduce((sum, f) => {
+        const nonRejectedFulfillments = requisition.fulfillments.filter(
+          (f) => f.deliveryStatus !== 'rejected'
+        );
+        for (const it of validatedItems) {
+          const suppliedTotal = nonRejectedFulfillments.reduce((sum, f) => {
             const found = f.items.find(
               (fi) => fi.medicineName.toLowerCase() === it.medicineName.toLowerCase()
             );
             return sum + (found?.quantitySupplied || 0);
           }, 0);
 
-          if (Number(it.quantityRequired) < suppliedTotal) {
+          if (it.quantityRequired < suppliedTotal) {
             return res.status(400).json({
               success: false,
               message: `Quantity for "${it.medicineName}" cannot be less than already supplied quantity (${suppliedTotal})`,
@@ -1074,21 +1162,6 @@ export const updateRequisition = async (req, res) => {
           }
         }
       }
-
-      const validatedItems = items.map((item) => {
-        if (!item.medicineName || !item.quantityRequired) {
-          throw new Error('Each item must have a medicineName and quantityRequired');
-        }
-        return {
-          medicineName: item.medicineName.trim(),
-          genericName: item.genericName ? item.genericName.trim() : '',
-          strength: item.strength ? item.strength.trim() : '',
-          quantityRequired: Number(item.quantityRequired),
-          unit: item.unit ? item.unit.trim() : 'box',
-          urgency: ['normal', 'urgent', 'emergency'].includes(item.urgency) ? item.urgency : 'normal',
-          notes: item.notes ? item.notes.trim() : '',
-        };
-      });
 
       requisition.items = validatedItems;
     }
@@ -1099,21 +1172,7 @@ export const updateRequisition = async (req, res) => {
 
     // Re-evaluate status if fulfillments exist
     if (requisition.fulfillments && requisition.fulfillments.length > 0) {
-      const activeFulfillments = requisition.fulfillments.filter((f) =>
-        ['confirmed', 'ready_for_pickup', 'dispatched', 'received'].includes(f.deliveryStatus)
-      );
-      const totalRequiredCount = requisition.items.reduce((sum, item) => sum + item.quantityRequired, 0);
-      const totalSuppliedSoFar = activeFulfillments.reduce((sum, f) => {
-        return sum + f.items.reduce((fSum, item) => fSum + item.quantitySupplied, 0);
-      }, 0);
-
-      if (activeFulfillments.length === 0) {
-        requisition.status = 'open';
-      } else if (totalSuppliedSoFar >= totalRequiredCount) {
-        requisition.status = 'fulfilled';
-      } else {
-        requisition.status = 'partially_fulfilled';
-      }
+      recalculateRequisitionStatus(requisition);
     }
 
     await requisition.save();
@@ -1272,21 +1331,7 @@ export const respondToFulfillmentOffer = async (req, res) => {
     }
 
     // Recalculate overall requisition status
-    const activeFulfillments = requisition.fulfillments.filter((f) =>
-      ['confirmed', 'ready_for_pickup', 'dispatched', 'received'].includes(f.deliveryStatus)
-    );
-    const totalRequiredCount = requisition.items.reduce((sum, item) => sum + item.quantityRequired, 0);
-    const totalSuppliedSoFar = activeFulfillments.reduce((sum, f) => {
-      return sum + f.items.reduce((fSum, item) => fSum + item.quantitySupplied, 0);
-    }, 0);
-
-    if (activeFulfillments.length === 0) {
-      requisition.status = 'open';
-    } else if (totalSuppliedSoFar >= totalRequiredCount) {
-      requisition.status = 'fulfilled';
-    } else {
-      requisition.status = 'partially_fulfilled';
-    }
+    recalculateRequisitionStatus(requisition);
 
     await requisition.save();
 

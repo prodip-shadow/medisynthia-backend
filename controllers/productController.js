@@ -116,11 +116,13 @@ export const getProduct = async (req, res) => {
       if (mongoose.Types.ObjectId.isValid(category)) {
         filter.category = category;
       } else {
+        const escapedCat = String(category).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const escapedCatSpaces = String(category).replace(/[-_]/g, ' ').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const catDoc = await Category.findOne({
           $or: [
-            { name: new RegExp(`^${category.replace(/[-_]/g, ' ')}$`, 'i') },
+            { name: new RegExp(`^${escapedCatSpaces}$`, 'i') },
             { slug: category },
-            { name: new RegExp(`^${category}$`, 'i') }
+            { name: new RegExp(`^${escapedCat}$`, 'i') }
           ]
         });
         if (catDoc) {
@@ -134,11 +136,13 @@ export const getProduct = async (req, res) => {
       if (mongoose.Types.ObjectId.isValid(subCategory)) {
         filter.subCategory = subCategory;
       } else {
+        const escapedSubCat = String(subCategory).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const escapedSubCatSpaces = String(subCategory).replace(/[-_]/g, ' ').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const subCatDoc = await SubCategory.findOne({
           $or: [
-            { name: new RegExp(`^${subCategory.replace(/[-_]/g, ' ')}$`, 'i') },
+            { name: new RegExp(`^${escapedSubCatSpaces}$`, 'i') },
             { slug: subCategory },
-            { name: new RegExp(`^${subCategory}$`, 'i') }
+            { name: new RegExp(`^${escapedSubCat}$`, 'i') }
           ]
         });
         if (subCatDoc) {
@@ -160,10 +164,11 @@ export const getProduct = async (req, res) => {
       filter.isMedicine = true;
     }
     if (search) {
+      const escapedSearch = String(search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       filter.$or = [
-        { productName: { $regex: search, $options: 'i' } },
-        { productGeneric: { $regex: search, $options: 'i' } },
-        { description: { $regex: search, $options: 'i' } }
+        { productName: { $regex: escapedSearch, $options: 'i' } },
+        { productGeneric: { $regex: escapedSearch, $options: 'i' } },
+        { description: { $regex: escapedSearch, $options: 'i' } }
       ];
     }
     if (isAvailable !== undefined && isAvailable !== null && isAvailable !== '') {
@@ -274,7 +279,7 @@ export const getProductById = async (req, res) => {
 
     let product = null;
     if (mongoose.Types.ObjectId.isValid(id)) {
-      product = await Products.findById(id)
+      product = await Products.findOne({ _id: id, approvalStatus: { $nin: ['pending', 'rejected'] } })
         .populate("category")
         .populate("subCategory")
         .populate("supplier")
@@ -283,7 +288,7 @@ export const getProductById = async (req, res) => {
         .populate("updatedBy", "username email phone")
         .populate("storeOwner", "shopName ownerName phone");
     } else {
-      product = await Products.findOne({ slug: id.toLowerCase() })
+      product = await Products.findOne({ slug: id.toLowerCase(), approvalStatus: { $nin: ['pending', 'rejected'] } })
         .populate("category")
         .populate("subCategory")
         .populate("supplier")
@@ -353,7 +358,7 @@ export const getProductBySlug = async (req, res) => {
 
     const normalizedSlug = slug.trim().toLowerCase();
 
-    let product = await Products.findOne({ slug: normalizedSlug })
+    let product = await Products.findOne({ slug: normalizedSlug, approvalStatus: { $nin: ['pending', 'rejected'] } })
       .populate("category")
       .populate("subCategory")
       .populate("supplier")
@@ -364,7 +369,7 @@ export const getProductBySlug = async (req, res) => {
 
     // Fallback 1: Check if slug is a valid MongoDB ObjectId (for backwards compatibility)
     if (!product && mongoose.Types.ObjectId.isValid(slug)) {
-      product = await Products.findById(slug)
+      product = await Products.findOne({ _id: slug, approvalStatus: { $nin: ['pending', 'rejected'] } })
         .populate("category")
         .populate("subCategory")
         .populate("supplier")

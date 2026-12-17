@@ -21,6 +21,9 @@ const loginLimiter = createRateLimiter(5, 60 * 1000); // 5 attempts per 60 secon
 const emailLimiter = createEmailRateLimiter(25, 60 * 60 * 1000); // 3 attempts per hour
 const otpVerifyLimiter = createEmailRateLimiter(10, 10 * 60 * 1000); // 10 attempts per 10 minutes for OTP verification
 const otpResendLimiter = createEmailRateLimiter(5, 5 * 60 * 1000); // 5 attempts per 5 minutes for OTP resend
+const forgetPasswordLimiter = createEmailRateLimiter(5, 15 * 60 * 1000); // 5 attempts per 15 minutes
+const passwordResetOtpLimiter = createEmailRateLimiter(5, 15 * 60 * 1000); // 5 attempts per 15 minutes
+const changePassLimiter = createEmailRateLimiter(5, 15 * 60 * 1000); // 5 attempts per 15 minutes
 
 router.post('/register', registerLimiter, registerAdmin);
 router.post('/verify', verification);
@@ -31,13 +34,13 @@ router.post('/verify/:email', otpVerifyLimiter, adminOTPVerify);
 router.post('/resend-otp/:email', otpResendLimiter, resendOtp);
 router.get('/alluser', adminAuthentication, getAllUser);
 router.get('/user/:userId', adminAuthentication, getUserById);
-router.get('/search-user',searchUser)
+router.get('/search-user', adminAuthentication, searchUser);
 router.patch('/block-user/:userId', adminAuthentication, blockUser);
 router.patch('/unblock-user/:userId', adminAuthentication, unblockUser);
 router.post('/logout', adminAuthentication, logoutAdmin);
-router.post('/forget', forgetPassword);
-router.post('/verifyotp/:email', verifyOtp);
-router.post('/changepass/:email',changePassword);
+router.post('/forget', forgetPasswordLimiter, forgetPassword);
+router.post('/verifyotp/:email', passwordResetOtpLimiter, verifyOtp);
+router.post('/changepass/:email', changePassLimiter, changePassword);
 
 
 router.get('/getuser',adminAuthentication,getAllUser);

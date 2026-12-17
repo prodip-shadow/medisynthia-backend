@@ -343,7 +343,14 @@ export const updateStoreOwnerProduct = async (req, res) => {
     }
 
     if (data.isAvailable !== undefined) {
-      updatedFields.isAvailable = data.isAvailable === "true" || data.isAvailable === true;
+      const wantAvailable = data.isAvailable === "true" || data.isAvailable === true;
+      if (wantAvailable && product.approvalStatus !== "approved") {
+        return res.status(400).json({
+          success: false,
+          message: "Cannot set isAvailable to true while product approvalStatus is not 'approved'",
+        });
+      }
+      updatedFields.isAvailable = wantAvailable;
     }
 
     // Dynamic SEO slug & canonicalUrl sync
@@ -399,6 +406,18 @@ export const updateStoreOwnerProduct = async (req, res) => {
       } else {
         await deleteFromCloudinary(oldUrl);
       }
+    }
+
+    const criticalFieldChanged =
+      (updatedFields.productName !== undefined && updatedFields.productName !== product.productName) ||
+      (updatedFields.productGeneric !== undefined && updatedFields.productGeneric !== product.productGeneric) ||
+      (updatedFields.prescriptionRequired !== undefined && updatedFields.prescriptionRequired !== product.prescriptionRequired) ||
+      (updatedFields.productPrice !== undefined && updatedFields.productPrice !== product.productPrice) ||
+      Boolean(updatedFields.productImgUrl);
+
+    if (criticalFieldChanged) {
+      updatedFields.approvalStatus = "pending";
+      updatedFields.isAvailable = false;
     }
 
     const updatedProduct = await Products.findByIdAndUpdate(id, { $set: updatedFields }, { new: true, runValidators: true })

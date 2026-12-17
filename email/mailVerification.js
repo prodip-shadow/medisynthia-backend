@@ -42,11 +42,7 @@ const mailVerification = async (token, email, name, URL) => {
         text: "Plaintext version of the message",
         html: htmlToSend,
     }
-    transporter.sendMail(mailConfiguration, function (error, info) {
-        if (error) {
-            throw new Error(error);
-        }
-    });
+    await transporter.sendMail(mailConfiguration);
 
 }
 export default mailVerification;

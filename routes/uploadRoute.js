@@ -6,27 +6,32 @@ import upload from "../middleware/upload.js";
 import Chat from "../models/chatModel.js";
 import { getIO } from "../socketHandlers/chatHandler.js";
 import { isCloudinaryConfigured, uploadToCloudinary } from "../config/cloudinary.js";
+import { userOrAdminAuthentication } from "../middleware/isAuthentication.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const CHAT_DIR = path.resolve(__dirname, "../chat");
 
 const router = express.Router();
 
-// Handle file uploads
-router.post("/", upload.single('file'), async (req, res) => {
+// Handle file uploads (authenticated users or admins only)
+router.post("/", userOrAdminAuthentication, upload.single('file'), async (req, res) => {
   try {
     if (!req.file) {
       return res.status(400).json({ error: "No file uploaded" });
     }
 
-    const { senderId, receiverId, senderType, message } = req.body;
-    
-    if (!senderId || !receiverId || !senderType) {
+    const isAdmin = Boolean(req.admin) || ['admin', 'super_admin'].includes(req.user?.role);
+    const senderId = (req.admin || req.user?._id || req.user?.id)?.toString();
+    const senderType = isAdmin ? "admin" : "user";
+    const { receiverId, message } = req.body;
+
+    if (!senderId || !receiverId) {
       // Clean up the uploaded file if validation fails
       if (req.file && fs.existsSync(req.file.path)) {
         fs.unlinkSync(req.file.path);
       }
-      return res.status(400).json({ error: "Sender, receiver IDs and sender type are required" });
+      return res.status(400).json({ error: "Receiver ID is required" });
     }
 
     let fileUrl = `/chat/${req.file.filename}`;
@@ -96,14 +101,30 @@ router.post("/", upload.single('file'), async (req, res) => {
   }
 });
 
-// Get file by filename
-router.get("/:filename", (req, res) => {
+// Get file by filename (authenticated & authorized)
+router.get("/:filename", userOrAdminAuthentication, async (req, res) => {
   try {
-    const filename = req.params.filename;
-    const filePath = path.join(__dirname, '../chat', filename);
-    
-    if (fs.existsSync(filePath)) {
-      res.sendFile(filePath);
+    const safeFilename = path.basename(req.params.filename || "");
+    if (!safeFilename || safeFilename === "." || safeFilename === "..") {
+      return res.status(400).json({ error: "Invalid filename" });
+    }
+
+    const resolvedPath = path.resolve(CHAT_DIR, safeFilename);
+    if (!resolvedPath.startsWith(CHAT_DIR + path.sep)) {
+      return res.status(403).json({ error: "Access denied" });
+    }
+
+    const isAdmin = Boolean(req.admin) || ['admin', 'super_admin'].includes(req.user?.role);
+    const requesterId = (req.user?._id || req.user?.id)?.toString();
+    if (!isAdmin) {
+      const chatRecord = await Chat.findOne({ fileUrl: `/chat/${safeFilename}` }).lean();
+      if (!chatRecord || (chatRecord.senderId !== requesterId && chatRecord.receiverId !== requesterId)) {
+        return res.status(403).json({ error: "Access denied" });
+      }
+    }
+
+    if (fs.existsSync(resolvedPath)) {
+      res.sendFile(resolvedPath);
     } else {
       res.status(404).json({ error: "File not found" });
     }

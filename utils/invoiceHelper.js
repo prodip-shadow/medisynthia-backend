@@ -1,6 +1,16 @@
 /**
  * Helper utility to generate printable HTML invoice/cash memo for orders
  */
+const escapeHtml = (value) => {
+  if (value === null || value === undefined) return '';
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+};
+
 export const generateInvoiceHtml = (order) => {
   if (!order) return '';
 
@@ -12,31 +22,45 @@ export const generateInvoiceHtml = (order) => {
     minute: '2-digit',
   }) : new Date().toLocaleDateString();
 
-  const customerName = order.isGuestOrder && order.guestInfo?.name
-    ? order.guestInfo.name
-    : (order.userId?.username || order.userId?.name || 'Valued Customer');
+  const customerName = escapeHtml(
+    order.isGuestOrder && order.guestInfo?.name
+      ? order.guestInfo.name
+      : (order.userId?.username || order.userId?.name || 'Valued Customer')
+  );
 
-  const customerPhone = order.isGuestOrder && order.guestInfo?.phone
-    ? order.guestInfo.phone
-    : (order.userId?.phone || 'N/A');
+  const customerPhone = escapeHtml(
+    order.isGuestOrder && order.guestInfo?.phone
+      ? order.guestInfo.phone
+      : (order.userId?.phone || 'N/A')
+  );
 
-  const customerEmail = order.isGuestOrder && order.guestInfo?.email
-    ? order.guestInfo.email
-    : (order.userId?.email || 'N/A');
+  const customerEmail = escapeHtml(
+    order.isGuestOrder && order.guestInfo?.email
+      ? order.guestInfo.email
+      : (order.userId?.email || 'N/A')
+  );
 
   const address = order.shippingAddress || {};
-  const formattedAddress = `${address.street || ''}, ${address.city || ''}, ${address.state || ''} ${address.zipCode || ''}, ${address.country || 'Bangladesh'}`;
+  const formattedAddress = escapeHtml(`${address.street || ''}, ${address.city || ''}, ${address.state || ''} ${address.zipCode || ''}, ${address.country || 'Bangladesh'}`);
+  const safeOrderId = escapeHtml(order.orderId);
+  const safeOrderDate = escapeHtml(orderDate);
+  const safePaymentMethod = escapeHtml((order.paymentMethod || 'COD').toUpperCase());
+  const safeOrderStatus = escapeHtml(order.orderStatus || 'Pending');
+  const safeCouponCode = escapeHtml(order.coupon?.code || '');
 
   const itemsHtml = (order.items || []).map((item, index) => {
     const itemTotal = (item.price * item.quantity).toFixed(2);
+    const itemName = escapeHtml(item.name || item.productId?.productName || 'Medicine/Product');
+    const itemPrice = escapeHtml(item.price);
+    const itemQty = escapeHtml(item.quantity);
     return `
       <tr>
         <td style="padding: 10px; border-bottom: 1px solid #eee; text-align: center;">${index + 1}</td>
         <td style="padding: 10px; border-bottom: 1px solid #eee;">
-          <strong>${item.name || item.productId?.productName || 'Medicine/Product'}</strong>
+          <strong>${itemName}</strong>
         </td>
-        <td style="padding: 10px; border-bottom: 1px solid #eee; text-align: center;">BDT ${item.price}</td>
-        <td style="padding: 10px; border-bottom: 1px solid #eee; text-align: center;">${item.quantity}</td>
+        <td style="padding: 10px; border-bottom: 1px solid #eee; text-align: center;">BDT ${itemPrice}</td>
+        <td style="padding: 10px; border-bottom: 1px solid #eee; text-align: center;">${itemQty}</td>
         <td style="padding: 10px; border-bottom: 1px solid #eee; text-align: right;">BDT ${itemTotal}</td>
       </tr>
     `;
@@ -47,7 +71,7 @@ export const generateInvoiceHtml = (order) => {
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>Invoice #${order.orderId}</title>
+  <title>Invoice #${safeOrderId}</title>
   <style>
     @page { size: A4 portrait; margin: 12mm; }
     * { box-sizing: border-box; }
@@ -80,8 +104,8 @@ export const generateInvoiceHtml = (order) => {
       </div>
       <div style="text-align: right;">
         <div class="invoice-title">CASH MEMO / INVOICE</div>
-        <div style="font-size: 13px; color: #888;">Order ID: <strong>#${order.orderId}</strong></div>
-        <div style="font-size: 13px; color: #888;">Date: ${orderDate}</div>
+        <div style="font-size: 13px; color: #888;">Order ID: <strong>#${safeOrderId}</strong></div>
+        <div style="font-size: 13px; color: #888;">Date: ${safeOrderDate}</div>
       </div>
     </div>
 
@@ -96,8 +120,8 @@ export const generateInvoiceHtml = (order) => {
       <div style="text-align: right; max-width: 300px;">
         <strong style="color: #00a859;">SHIPPING ADDRESS:</strong><br>
         ${formattedAddress}<br>
-        <strong>Payment Method:</strong> ${(order.paymentMethod || 'COD').toUpperCase()}<br>
-        <strong>Order Status:</strong> <span class="badge">${order.orderStatus || 'Pending'}</span>
+        <strong>Payment Method:</strong> ${safePaymentMethod}<br>
+        <strong>Order Status:</strong> <span class="badge">${safeOrderStatus}</span>
       </div>
     </div>
 
@@ -118,7 +142,7 @@ export const generateInvoiceHtml = (order) => {
 
     <div class="totals">
       <div><span>Subtotal:</span> <span>BDT ${order.subtotal?.toFixed(2) || '0.00'}</span></div>
-      ${order.couponDiscount > 0 ? `<div style="color: #d9534f;"><span>Coupon Discount (${order.coupon?.code || ''}):</span> <span>- BDT ${order.couponDiscount.toFixed(2)}</span></div>` : ''}
+      ${order.couponDiscount > 0 ? `<div style="color: #d9534f;"><span>Coupon Discount (${safeCouponCode}):</span> <span>- BDT ${order.couponDiscount.toFixed(2)}</span></div>` : ''}
       <div><span>Delivery Charge:</span> <span>BDT ${order.deliveryCharge?.toFixed(2) || '120.00'}</span></div>
       <div class="grand-total"><span>Total Amount:</span> <span>BDT ${order.totalAmount?.toFixed(2) || '0.00'}</span></div>
     </div>

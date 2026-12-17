@@ -31,6 +31,9 @@ const productSchema = new mongoose.Schema({
   storageConditions: { type: String, trim: true, default: "" },
 
   isAvailable: { type: Boolean, default: true },
+  stock: { type: Number, default: 100, min: 0 },
+  batchNumber: { type: String, trim: true, default: "" },
+  expiryDate: { type: Date, default: null },
   productPrice: { 
     type: Number, 
     required: function() { return !this.isCallForPrice; }, 

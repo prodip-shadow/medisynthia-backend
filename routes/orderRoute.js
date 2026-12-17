@@ -3,6 +3,7 @@ import {
     createGuestOrder,
     getUserOrders,
     getOrderById,
+    trackOrder,
     getOrderInvoice,
     updateOrderStatus,
     cancelOrder,
@@ -23,24 +24,33 @@ import {
     getParcelTracking,
 } from "../controllers/orderController.js";
 
-import { userAuthentication,adminAuthentication } from "../middleware/isAuthentication.js";
+import { userAuthentication, adminAuthentication, optionalUserAuthentication } from "../middleware/isAuthentication.js";
+import { createRateLimiter } from "../middleware/rateLimiter.js";
 import express from 'express';
 
 const router = express.Router();
+const deliveryConfirmLimiter = createRateLimiter(10, 15 * 60 * 1000);
+
+const optionalAdminForRider = (req, res, next) => {
+    if (req.headers.authorization && req.headers.authorization.startsWith("Bearer ")) {
+        return adminAuthentication(req, res, next);
+    }
+    return next();
+};
 
 // Delivery App & Courier Integration Routes (#9, #23)
 router.get('/delivery/carriers', getDeliveryCarriers);
-router.post('/delivery/confirm', confirmDeliveryByRider);
+router.post('/delivery/confirm', deliveryConfirmLimiter, optionalAdminForRider, confirmDeliveryByRider);
 router.post('/delivery/webhook', handleDeliveryAppWebhook);
 router.get('/delivery/track/:trackingCode', getParcelTracking);
 router.post('/admin/orders/:orderId/dispatch-delivery', adminAuthentication, dispatchOrderToDeliveryApp);
 
 // Guest Order Route (No Auth required)
 router.post('/guest/create', createGuestOrder);
-router.get('/track/:orderId', getOrderById);
+router.get('/track/:orderId', trackOrder);
 
-// Invoice Routes (Public/User & Admin)
-router.get('/orders/:orderId/invoice', getOrderInvoice);
+// Invoice Routes (User/Guest & Admin)
+router.get('/orders/:orderId/invoice', optionalUserAuthentication, getOrderInvoice);
 router.get('/admin/orders/:orderId/invoice', adminAuthentication, getOrderInvoice);
 
 // Order routes

@@ -127,6 +127,13 @@ export const addToCart = async (req, res) => {
     const product = await Products.findById(productId).populate('category').populate('subCategory');
     if (!product) return res.status(404).json({ success: false, message: "Product not found" });
 
+    if (product.isAvailable === false || (product.approvalStatus && product.approvalStatus !== "approved")) {
+      return res.status(400).json({
+        success: false,
+        message: "This product is currently unavailable",
+      });
+    }
+
     // Call for Price guard (#10)
     if (product.isCallForPrice) {
       return res.status(400).json({
@@ -145,6 +152,15 @@ export const addToCart = async (req, res) => {
     const existingItemIndex = cart.items.findIndex(
       (item) => (item.productId?._id || item.productId)?.toString() === String(productId)
     );
+
+    const existingQty = existingItemIndex !== -1 ? Number(cart.items[existingItemIndex].quantity) || 0 : 0;
+    const desiredQty = existingQty + qty;
+    if (typeof product.stock === 'number' && product.stock < desiredQty) {
+      return res.status(400).json({
+        success: false,
+        message: `Insufficient stock. Only ${product.stock} unit(s) available.`,
+      });
+    }
 
     if (existingItemIndex !== -1) {
       cart.items[existingItemIndex].quantity += qty;
@@ -202,6 +218,17 @@ export const updateCartItem = async (req, res) => {
     if (itemIndex === -1) return res.status(404).json({
       success: false,
       message: 'Item not found in cart'
+    });
+
+    const product = await Products.findById(cart.items[itemIndex].productId);
+    if (!product) return res.status(404).json({
+      success: false,
+      message: 'Product not found'
+    });
+
+    if (qty > product.stock) return res.status(400).json({
+      success: false,
+      message: `Insufficient stock. Only ${product.stock} available`
     });
 
     cart.items[itemIndex].quantity = qty;

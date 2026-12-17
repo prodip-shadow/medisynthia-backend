@@ -8,10 +8,18 @@ import mailVerification from '../email/mailVerification.js';
 import { sendOtpMail } from '../email/sendOtpMail.js';
 import { validatePasswordStrength } from '../utils/passwordUtils.js';
 import { sanitizeEmail, sanitizeUsername, sanitizePhone, isValidEmail, isValidUsername, isValidPhone } from '../utils/inputSanitization.js';
-import { blacklistToken } from '../utils/tokenBlacklist.js';
+import { blacklistToken, isTokenBlacklisted } from '../utils/tokenBlacklist.js';
 import dotenv from 'dotenv'
 import mongoose from 'mongoose';
+import crypto from 'crypto';
 dotenv.config();
+
+const getRefreshSecret = () => {
+  if (process.env.REFRESH_SECRET_KEY) {
+    return process.env.REFRESH_SECRET_KEY;
+  }
+  return crypto.createHmac('sha256', process.env.SECRET_KEY || '').update('refresh-token-secret').digest('hex');
+};
 
 // Register Admin
 export const registerAdmin = async (req, res) => {
@@ -71,17 +79,25 @@ export const registerAdmin = async (req, res) => {
     }
 
     const hashedPassword = await bcrypt.hash(password, 10);
-    const admin = await Admin.create({
-      username,
-      email,
-      password: hashedPassword,
-      phone
-    });
+    let admin;
+    if (existingAdmin) {
+      existingAdmin.username = username;
+      existingAdmin.password = hashedPassword;
+      existingAdmin.phone = phone;
+      admin = await existingAdmin.save();
+    } else {
+      admin = await Admin.create({
+        username,
+        email,
+        password: hashedPassword,
+        phone
+      });
+    }
 
     const token = jwt.sign({ id: admin._id }, process.env.SECRET_KEY, { expiresIn: "10m" });
     const superAdminEmail = process.env.SUPER_ADMIN_EMAIL;
     const adminRUL = process.env.ADMIN_URL;
-    mailVerification(token, superAdminEmail, admin.username, adminRUL);
+    await mailVerification(token, superAdminEmail, admin.username, adminRUL);
     admin.token = token;
     await admin.save();
 
@@ -134,7 +150,7 @@ export const verification = async (req, res) => {
       });
     }
     if (admin.isVerified) {
-      return res.status(200).json({
+      return res.status(400).json({
         success: false,
         message: "Admin already verified!"
       })
@@ -223,8 +239,8 @@ export const resendOtp = async (req, res) => {
         message: "You are not a verified admin"
       });
     }
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    const otpExpired = new Date(Date.now() + 3 * 60 * 1000); // 3 minutes
+    const otp = crypto.randomInt(100000, 1000000).toString();
+    const otpExpired = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
     admin.otp = otp;
     admin.otpExpired = otpExpired;
     await admin.save();
@@ -278,15 +294,15 @@ export const adminLoggedIn = async (req, res) => {
 
     const matchPass = await bcrypt.compare(password, admin.password);
     if (!matchPass) {
-      return res.status(403).json({
+      return res.status(401).json({
         success: false,
         message: "Incorrect password"
       });
     }
 
     // Generate OTP
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    const otpExpired = new Date(Date.now() + 3 * 60 * 1000); // 3 minutes
+    const otp = crypto.randomInt(100000, 1000000).toString();
+    const otpExpired = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
 
     admin.otp = otp;
     admin.otpExpired = otpExpired;
@@ -354,14 +370,18 @@ export const adminOTPVerify = async (req, res) => {
     admin.otp = null;
     admin.otpExpired = null;
 
+    const accessToken = jwt.sign({ id: admin._id, tokenType: 'admin' }, process.env.SECRET_KEY, { expiresIn: "10m" });
+    const refreshToken = jwt.sign({ id: admin._id, tokenType: 'refresh' }, getRefreshSecret(), { expiresIn: "120d" });
+
     // Remove old sessions
     await Session.deleteMany({ userId: admin._id });
 
     // Create new session
-    await Session.create({ userId: admin._id });
-
-    const accessToken = jwt.sign({ id: admin._id }, process.env.SECRET_KEY, { expiresIn: "10m" });
-    const refreshToken = jwt.sign({ id: admin._id }, process.env.REFRESH_SECRET_KEY || process.env.SECRET_KEY, { expiresIn: "120d" });
+    await Session.create({
+      userId: admin._id,
+      refreshToken,
+      expiresAt: new Date(Date.now() + 120 * 24 * 60 * 60 * 1000),
+    });
 
     admin.isLoggedIn = true;
     await admin.save();
@@ -407,6 +427,11 @@ export const logoutAdmin = async (req, res) => {
       await blacklistToken(token, 'access', null, userId);
     }
 
+    const refreshToken = req.body?.refreshToken || req.headers['x-refresh-token'];
+    if (refreshToken) {
+      await blacklistToken(refreshToken, 'refresh', null, userId);
+    }
+
     await Session.deleteMany({ userId });
 
     const admin = await Admin.findById(userId);
@@ -437,14 +462,15 @@ export const logoutAdmin = async (req, res) => {
 // Forget Password (Send OTP) 
 export const forgetPassword = async (req, res) => {
   try {
-    const { email } = req.body;
-    if (!email) {
+    const rawEmail = req.body?.email;
+    if (!rawEmail) {
       return res.status(400).json({
         success: false,
         message: "Email is required"
       });
     }
 
+    const email = String(rawEmail).trim().toLowerCase();
     const admin = await Admin.findOne({ email });
     if (!admin) {
       return res.status(404).json({
@@ -453,9 +479,9 @@ export const forgetPassword = async (req, res) => {
       });
     }
 
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    const otp = crypto.randomInt(100000, 1000000).toString();
     admin.otp = otp;
-    admin.otpExpired = Date.now() + 3 * 60 * 1000; // 10 minutes
+    admin.otpExpired = Date.now() + 10 * 60 * 1000; // 10 minutes
     await admin.save();
 
     await sendOtpMail(email, otp, admin.username);
@@ -476,7 +502,7 @@ export const forgetPassword = async (req, res) => {
 export const verifyOtp = async (req, res) => {
   try {
     const { otp } = req.body;
-    const email = req.params.email;
+    const email = String(req.params.email || "").trim().toLowerCase();
 
     if (!otp) {
       return res.status(400).json({
@@ -514,13 +540,19 @@ export const verifyOtp = async (req, res) => {
       });
     }
 
+    const resetToken = crypto.randomBytes(32).toString('hex');
+    const hashedResetToken = crypto.createHash('sha256').update(resetToken).digest('hex');
+
     admin.otp = null;
     admin.otpExpired = null;
+    admin.resetPasswordToken = hashedResetToken;
+    admin.resetPasswordExpires = new Date(Date.now() + 15 * 60 * 1000);
     await admin.save();
 
     return res.status(200).json({
       success: true,
-      message: "OTP verified successfully"
+      message: "OTP verified successfully",
+      resetToken
     });
   } catch (error) {
     return res.status(500).json({
@@ -535,11 +567,19 @@ export const changePassword = async (req, res) => {
   try {
     const email = req.params.email;
     const { password, confirmPassword } = req.body;
+    const resetToken = req.body.resetToken || req.headers['x-reset-token'];
 
     if (!email) {
       return res.status(404).json({
         success: false,
         message: "Email not found"
+      });
+    }
+
+    if (!resetToken) {
+      return res.status(400).json({
+        success: false,
+        message: "Reset token is required"
       });
     }
 
@@ -575,9 +615,29 @@ export const changePassword = async (req, res) => {
       });
     }
 
+    const hashedResetToken = crypto.createHash('sha256').update(resetToken).digest('hex');
+    if (!admin.resetPasswordToken || !admin.resetPasswordExpires || admin.resetPasswordToken !== hashedResetToken) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid reset token"
+      });
+    }
+
+    if (admin.resetPasswordExpires < new Date()) {
+      return res.status(400).json({
+        success: false,
+        message: "Reset token has expired. Please request a new OTP"
+      });
+    }
+
     const hashPass = await bcrypt.hash(password, 10);
     admin.password = hashPass;
+    admin.resetPasswordToken = null;
+    admin.resetPasswordExpires = null;
+    admin.isLoggedIn = false;
     await admin.save();
+
+    await Session.deleteMany({ userId: admin._id });
 
     return res.status(200).json({
       success: true,
@@ -602,7 +662,7 @@ export const getAllUser = async (req, res) => {
 
     // Fetch users with pagination
     const users = await User.find()
-      .select("-password")
+      .select("-password -token -otp -otpExpired -registrationOtp -registrationOtpExpired -resetPasswordToken -resetPasswordExpires")
       .skip(skip)
       .limit(limit);
 
@@ -662,13 +722,17 @@ export const searchUser = async (req, res) => {
       });
     }
 
+    const escapedSearch = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
     const user = await User.find({
       $or: [
-        { username: { $regex: `^${search}`, $options: "i" } },
-        { email: { $regex: `^${search}`, $options: "i" } },
-        { phone: { $regex: `^${search}`, $options: "i" } },
+        { username: { $regex: `^${escapedSearch}`, $options: "i" } },
+        { email: { $regex: `^${escapedSearch}`, $options: "i" } },
+        { phone: { $regex: `^${escapedSearch}`, $options: "i" } },
       ]
-    }).limit(20);
+    })
+      .select('-password -otp -otpExpired -token -registrationOtp -registrationOtpExpired -resetPasswordToken -resetPasswordExpires')
+      .limit(20);
 
     if (user.length === 0) {
       return res.status(404).json({
@@ -764,7 +828,7 @@ export const getAllAdmins = async (req, res) => {
     const skip = (page - 1) * limit;
 
     const admins = await Admin.find()
-      .select("-password -otp -otpExpired -token")
+      .select("-password -otp -otpExpired -token -resetPasswordToken -resetPasswordExpires -deleteOtp -deleteOtpExpired")
       .skip(skip)
       .limit(limit)
       .sort({ createdAt: -1 });
@@ -801,14 +865,16 @@ export const searchAdmin = async (req, res) => {
       });
     }
 
+    const escapedSearch = search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
     const admins = await Admin.find({
       $or: [
-        { username: { $regex: search, $options: "i" } },
-        { email: { $regex: search, $options: "i" } },
-        { phone: { $regex: search, $options: "i" } },
+        { username: { $regex: escapedSearch, $options: "i" } },
+        { email: { $regex: escapedSearch, $options: "i" } },
+        { phone: { $regex: escapedSearch, $options: "i" } },
       ]
     })
-      .select("-password -otp -otpExpired -token")
+      .select("-password -otp -otpExpired -token -resetPasswordToken -resetPasswordExpires -deleteOtp -deleteOtpExpired")
       .limit(20);
 
     if (admins.length === 0) {
@@ -839,9 +905,9 @@ export const getAdminById = async (req, res) => {
 
     let admin;
     if (mongoose.Types.ObjectId.isValid(adminId)) {
-      admin = await Admin.findById(adminId).select("-password -otp -otpExpired -token");
+      admin = await Admin.findById(adminId).select("-password -otp -otpExpired -token -resetPasswordToken -resetPasswordExpires -deleteOtp -deleteOtpExpired");
     } else {
-      admin = await Admin.findOne({ email: adminId }).select("-password -otp -otpExpired -token");
+      admin = await Admin.findOne({ email: adminId }).select("-password -otp -otpExpired -token -resetPasswordToken -resetPasswordExpires -deleteOtp -deleteOtpExpired");
     }
 
     if (!admin) {
@@ -1003,8 +1069,23 @@ export const refreshAdminToken = async (req, res) => {
       });
     }
 
+    const blacklisted = await isTokenBlacklisted(refreshToken);
+    if (blacklisted) {
+      return res.status(401).json({
+        success: false,
+        message: "Refresh token has been revoked. Please login again."
+      });
+    }
+
     try {
-      const decoded = jwt.verify(refreshToken, process.env.REFRESH_SECRET_KEY || process.env.SECRET_KEY);
+      const decoded = jwt.verify(refreshToken, getRefreshSecret());
+      if (decoded.tokenType && decoded.tokenType !== 'refresh') {
+        return res.status(401).json({
+          success: false,
+          message: "Invalid token type"
+        });
+      }
+
       const admin = await Admin.findById(decoded.id);
 
       if (!admin) {
@@ -1014,7 +1095,29 @@ export const refreshAdminToken = async (req, res) => {
         });
       }
 
-      const newAccessToken = jwt.sign({ id: admin._id }, process.env.SECRET_KEY, { expiresIn: "10m" });
+      if (!admin.isVerified) {
+        return res.status(403).json({
+          success: false,
+          message: "Admin account is not verified"
+        });
+      }
+
+      if (admin.isBlocked) {
+        return res.status(403).json({
+          success: false,
+          message: "Your account is blocked!"
+        });
+      }
+
+      const activeSession = await Session.findOne({ userId: admin._id, refreshToken });
+      if (!activeSession) {
+        return res.status(401).json({
+          success: false,
+          message: "Session expired or revoked. Please login again."
+        });
+      }
+
+      const newAccessToken = jwt.sign({ id: admin._id, tokenType: 'admin' }, process.env.SECRET_KEY, { expiresIn: "10m" });
 
       return res.status(200).json({
         success: true,
@@ -1089,7 +1192,7 @@ export const requestDeleteAdminOtp = async (req, res) => {
     }
 
     // Generate 6-digit delete OTP (valid for 5 minutes)
-    const deleteOtp = Math.floor(100000 + Math.random() * 900000).toString();
+    const deleteOtp = crypto.randomInt(100000, 1000000).toString();
     const deleteOtpExpired = new Date(Date.now() + 5 * 60 * 1000);
 
     superAdmin.deleteOtp = deleteOtp;
