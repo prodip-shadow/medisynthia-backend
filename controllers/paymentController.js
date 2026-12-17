@@ -1,11 +1,21 @@
 import axios from 'axios';
 import { Order } from '../models/orderModel.js';
+import { Prescription } from '../models/prescriptionModel.js';
 import { User } from '../models/userModel.js';
 import { Cart } from '../models/cartModel.js';
 import { broadcastLiveNotification } from '../socketHandlers/chatHandler.js';
 
 // Helper function to initiate an SSLCommerz payment session
 export const initiateSslSession = async (order, customerOverride = {}) => {
+  if (order.prescriptionId) {
+    const prescription = await Prescription.findById(order.prescriptionId);
+    if (!prescription || prescription.status !== 'Approved') {
+      const rxErr = new Error('Prescription must be approved before payment');
+      rxErr.statusCode = 400;
+      throw rxErr;
+    }
+  }
+
   const storeId = process.env.SSLCOMMERZ_STORE_ID;
   const storePasswd = process.env.SSLCOMMERZ_STORE_PASSWORD;
   const baseUrl = process.env.SSLCOMMERZ_BASE_URL || 'https://sandbox.sslcommerz.com';
@@ -127,6 +137,16 @@ export const initOrderPayment = async (req, res) => {
         success: false,
         message: 'This order is already paid',
       });
+    }
+
+    if (order.prescriptionId) {
+      const prescription = await Prescription.findById(order.prescriptionId);
+      if (!prescription || prescription.status !== 'Approved') {
+        return res.status(400).json({
+          success: false,
+          message: 'Prescription must be approved before payment',
+        });
+      }
     }
 
     const paymentResult = await initiateSslSession(order);

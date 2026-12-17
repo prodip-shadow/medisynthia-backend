@@ -1,4 +1,6 @@
 import { Prescription } from "../models/prescriptionModel.js";
+import { Order } from "../models/orderModel.js";
+import { Products } from "../models/productModel.js";
 import fs from "fs";
 import path from "path";
 import { uploadFileAndCleanup, deleteFromCloudinary, cleanupLocalFile } from "../config/cloudinary.js";
@@ -32,6 +34,14 @@ export const uploadPrescription = async (req, res) => {
       });
     }
 
+    if (isGuest && (!data?.guestPhone || !String(data.guestPhone).trim())) {
+      cleanupLocalFile(file);
+      return res.status(400).json({
+        success: false,
+        message: "Guest phone number is required!",
+      });
+    }
+
     if (!file) {
       return res.status(400).json({
         success: false,
@@ -44,6 +54,7 @@ export const uploadPrescription = async (req, res) => {
     const prescription = await Prescription.create({
       userId,
       isGuest,
+      guestPhone: isGuest ? String(data.guestPhone).trim() : null,
       notes: data.notes,
       prescriptionUrl,
     });
@@ -137,6 +148,26 @@ export const deletePrescription = async (req, res) => {
     const prescription = await Prescription.findById(id);
     if (!prescription) {
       return res.status(404).json({ success: false, message: "Prescription not found" });
+    }
+
+    if (status === 'Rejected') {
+      const pendingOrders = await Order.find({
+        prescriptionId: prescription._id,
+        orderStatus: 'Pending',
+      });
+      for (const order of pendingOrders) {
+        order.orderStatus = 'Cancelled';
+        await order.save();
+        for (const item of order.items || []) {
+          const qty = Number(item.quantity);
+          if (!item.productId || !Number.isInteger(qty) || qty < 1) continue;
+          try {
+            await Products.findByIdAndUpdate(item.productId, { $inc: { stock: qty } });
+          } catch (stockErr) {
+            console.error(`Warning: Failed to restore stock for product ${item.productId}:`, stockErr.message);
+          }
+        }
+      }
     }
 
     const requesterId = (req.user?._id || req.user?.id)?.toString();
@@ -266,6 +297,26 @@ export const getPrescriptionById = async (req, res) => {
       return res.status(404).json({ success: false, message: "Prescription not found" });
     }
 
+    if (status === 'Rejected') {
+      const pendingOrders = await Order.find({
+        prescriptionId: prescription._id,
+        orderStatus: 'Pending',
+      });
+      for (const order of pendingOrders) {
+        order.orderStatus = 'Cancelled';
+        await order.save();
+        for (const item of order.items || []) {
+          const qty = Number(item.quantity);
+          if (!item.productId || !Number.isInteger(qty) || qty < 1) continue;
+          try {
+            await Products.findByIdAndUpdate(item.productId, { $inc: { stock: qty } });
+          } catch (stockErr) {
+            console.error(`Warning: Failed to restore stock for product ${item.productId}:`, stockErr.message);
+          }
+        }
+      }
+    }
+
     res.status(200).json({
       success: true,
       prescription,
@@ -315,6 +366,26 @@ export const updatePrescriptionStatus = async (req, res) => {
 
     if (!prescription) {
       return res.status(404).json({ success: false, message: "Prescription not found" });
+    }
+
+    if (status === 'Rejected') {
+      const pendingOrders = await Order.find({
+        prescriptionId: prescription._id,
+        orderStatus: 'Pending',
+      });
+      for (const order of pendingOrders) {
+        order.orderStatus = 'Cancelled';
+        await order.save();
+        for (const item of order.items || []) {
+          const qty = Number(item.quantity);
+          if (!item.productId || !Number.isInteger(qty) || qty < 1) continue;
+          try {
+            await Products.findByIdAndUpdate(item.productId, { $inc: { stock: qty } });
+          } catch (stockErr) {
+            console.error(`Warning: Failed to restore stock for product ${item.productId}:`, stockErr.message);
+          }
+        }
+      }
     }
 
     if (status === 'Approved' || status === 'Rejected') {

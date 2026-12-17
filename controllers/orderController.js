@@ -14,32 +14,106 @@ import { dispatchToDeliveryApp, handleDeliveryWebhook, SUPPORTED_CARRIERS } from
 import { initiateSslSession } from './paymentController.js';
 import { sendOrderConfirmationEmail } from '../email/orderConfirmationMail.js';
 
+const maskOtpInInstruction = (value) => {
+  if (typeof value !== 'string') return value;
+  return value.replace(/(Verify Delivery OTP\s*\()[^)]+(\))/gi, '$1******$2');
+};
+
+const stripOtpFields = (value) => {
+  if (Array.isArray(value)) {
+    return value.map(stripOtpFields);
+  }
+  if (value && typeof value === 'object' && !(value instanceof Date)) {
+    const plain = typeof value.toObject === 'function' ? value.toObject() : value;
+    const result = {};
+    for (const [key, val] of Object.entries(plain)) {
+      if (key === 'delivery_otp' || key === 'deliveryOtp') {
+        continue;
+      }
+      if ((key === 'special_instruction' || key === 'note') && typeof val === 'string') {
+        result[key] = maskOtpInInstruction(val);
+      } else {
+        result[key] = stripOtpFields(val);
+      }
+    }
+    return result;
+  }
+  return value;
+};
+
 const sanitizeAdminOrder = (order) => {
   const safeOrder = typeof order.toObject === 'function' ? order.toObject() : { ...order };
   const hasOtp = Boolean(safeOrder.deliveryOtp);
   delete safeOrder.deliveryOtp;
   safeOrder.deliveryOtpRequired = hasOtp;
+  if (safeOrder.deliveryPartner) {
+    safeOrder.deliveryPartner = { ...safeOrder.deliveryPartner };
+    if (safeOrder.deliveryPartner.deliveryPayload) {
+      safeOrder.deliveryPartner.deliveryPayload = stripOtpFields(safeOrder.deliveryPartner.deliveryPayload);
+    }
+    if (safeOrder.deliveryPartner.deliveryAppResponse) {
+      safeOrder.deliveryPartner.deliveryAppResponse = stripOtpFields(safeOrder.deliveryPartner.deliveryAppResponse);
+    }
+  }
   return safeOrder;
 };
 
-const validatePrescriptionForOrder = async ({ requiresPrescription, prescriptionId, userId = null }) => {
+const validatePrescriptionForOrder = async ({
+  requiresPrescription,
+  prescriptionId,
+  userId = null,
+  guestPhone = null,
+  allowPendingGuest = false,
+}) => {
   if (!requiresPrescription) {
-    return { valid: true, prescriptionId: prescriptionId && mongoose.Types.ObjectId.isValid(prescriptionId) ? prescriptionId : null };
+    return {
+      valid: true,
+      prescriptionId: prescriptionId && mongoose.Types.ObjectId.isValid(prescriptionId) ? prescriptionId : null,
+      isPendingVerification: false,
+    };
   }
   if (!prescriptionId || !mongoose.Types.ObjectId.isValid(prescriptionId)) {
     return { valid: false, status: 400, message: "Prescription is required for one or more medicines in your order" };
   }
   const prescription = await Prescription.findById(prescriptionId);
-  if (!prescription || prescription.status !== 'Approved') {
+  if (!prescription) {
     return { valid: false, status: 400, message: "An approved prescription is required for one or more medicines in your order" };
   }
-  if (!userId && prescription.userId) {
-    return { valid: false, status: 400, message: "Please upload a guest prescription for this order" };
+
+  if (!userId) {
+    if (prescription.userId) {
+      return { valid: false, status: 400, message: "Please upload a guest prescription for this order" };
+    }
+    if (prescription.usedByOrderId) {
+      return { valid: false, status: 400, message: "This prescription has already been used for another order" };
+    }
+    const normalizedRxPhone = String(prescription.guestPhone || '').trim();
+    const normalizedGuestPhone = String(guestPhone || '').trim();
+    if (!normalizedRxPhone || !normalizedGuestPhone || normalizedRxPhone !== normalizedGuestPhone) {
+      return { valid: false, status: 400, message: "Prescription phone number does not match guest phone number" };
+    }
+    if (prescription.status === 'Rejected') {
+      return { valid: false, status: 400, message: "This prescription has been rejected. Please upload a valid prescription." };
+    }
+    if (prescription.status === 'Pending') {
+      if (allowPendingGuest) {
+        return { valid: true, prescriptionId: prescription._id, isPendingVerification: true };
+      }
+      return { valid: false, status: 400, message: "An approved prescription is required for one or more medicines in your order" };
+    }
+    if (prescription.status !== 'Approved') {
+      return { valid: false, status: 400, message: "An approved prescription is required for one or more medicines in your order" };
+    }
+    return { valid: true, prescriptionId: prescription._id, isPendingVerification: false };
   }
-  if (userId && prescription.userId?.toString() !== userId.toString()) {
+
+  if (prescription.status !== 'Approved') {
+    return { valid: false, status: 400, message: "An approved prescription is required for one or more medicines in your order" };
+  }
+  if (prescription.userId?.toString() !== userId.toString()) {
     return { valid: false, status: 400, message: "Prescription is required for one or more medicines in your order" };
   }
-  return { valid: true, prescriptionId: prescription._id };
+  return { valid: true, prescriptionId: prescription._id, isPendingVerification: false };
 };
 
 const restoreStock = async (items = []) => {
@@ -389,6 +463,10 @@ export const createOrder = async (req, res) => {
       throw createErr;
     }
 
+    if (rxCheck.prescriptionId) {
+      await Prescription.findByIdAndUpdate(rxCheck.prescriptionId, { usedByOrderId: order._id });
+    }
+
     // Record coupon usage if applied
     if (couponDoc && couponDiscount > 0) {
       try {
@@ -405,7 +483,7 @@ export const createOrder = async (req, res) => {
     }
 
     let paymentUrl = null;
-    if (paymentMethod === 'sslcommerz') {
+    if (paymentMethod === 'sslcommerz' && !rxCheck.isPendingVerification) {
       try {
         const sslRes = await initiateSslSession(order, {
           name: req.user.username || req.user.name,
@@ -650,6 +728,17 @@ export const updateOrderStatus = async (req, res) => {
     }
 
     const wasCancelled = order.orderStatus === 'Cancelled';
+
+    const statusesRequiringApprovedRx = ['Confirmed', 'Processing', 'Shipped', 'Delivered'];
+    if (orderStatus && statusesRequiringApprovedRx.includes(orderStatus) && order.prescriptionId) {
+      const rx = await Prescription.findById(order.prescriptionId);
+      if (!rx || rx.status !== 'Approved') {
+        return res.status(400).json({
+          success: false,
+          message: "Prescription must be approved before advancing this order status",
+        });
+      }
+    }
 
     // If trying to set status to Delivered, require matching OTP if provided or enforce OTP check
     if (orderStatus === 'Delivered') {
@@ -1124,7 +1213,7 @@ export const createOrderForCustomer = async (req, res) => {
     res.status(201).json({
       success: true,
       message: 'Order created successfully for customer',
-      order: populatedOrder
+      order: sanitizeAdminOrder(populatedOrder)
     });
 
   } catch (error) {
@@ -1826,6 +1915,8 @@ export const createGuestOrder = async (req, res) => {
       requiresPrescription,
       prescriptionId,
       userId: null,
+      guestPhone: shippingAddress?.phone || guestInfo?.phone,
+      allowPendingGuest: true,
     });
     if (!rxCheck.valid) {
       return res.status(rxCheck.status).json({
@@ -1868,6 +1959,10 @@ export const createGuestOrder = async (req, res) => {
       throw createErr;
     }
 
+    if (rxCheck.prescriptionId) {
+      await Prescription.findByIdAndUpdate(rxCheck.prescriptionId, { usedByOrderId: order._id });
+    }
+
     if (couponDoc && couponDiscount > 0) {
       try {
         couponDoc.usedCount += 1;
@@ -1884,7 +1979,7 @@ export const createGuestOrder = async (req, res) => {
     }
 
     let paymentUrl = null;
-    if (paymentMethod === 'sslcommerz') {
+    if (paymentMethod === 'sslcommerz' && !rxCheck.isPendingVerification) {
       try {
         const sslRes = await initiateSslSession(order, guestInfo);
         paymentUrl = sslRes.gatewayUrl;
@@ -1935,6 +2030,16 @@ export const createGuestOrder = async (req, res) => {
         deliveryOtp: order.deliveryOtp,
       }).catch((emailErr) => {
         console.error("Warning: Failed to send guest order confirmation email:", emailErr.message);
+      });
+    }
+
+    if (rxCheck.isPendingVerification) {
+      return res.status(201).json({
+        success: true,
+        requiresPrescriptionVerification: true,
+        message: "Order placed! Your prescription is pending pharmacist verification before payment and dispatch.",
+        order,
+        paymentUrl: null,
       });
     }
 
@@ -2053,6 +2158,16 @@ export const dispatchOrderToDeliveryApp = async (req, res) => {
       });
     }
 
+    if (order.prescriptionId) {
+      const rx = await Prescription.findById(order.prescriptionId);
+      if (!rx || rx.status !== 'Approved') {
+        return res.status(400).json({
+          success: false,
+          message: "Prescription must be approved before dispatching this order",
+        });
+      }
+    }
+
     // Call delivery app service to pass delivery data
     const dispatchResult = await dispatchToDeliveryApp(order, {
       carrier,
@@ -2109,7 +2224,7 @@ export const dispatchOrderToDeliveryApp = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: `Order #${order.orderId} delivery data passed to ${dispatchResult.carrier} successfully`,
-      dispatchResult,
+      dispatchResult: stripOtpFields(dispatchResult),
       order: sanitizeAdminOrder(order),
     });
   } catch (error) {
@@ -2206,6 +2321,72 @@ export const getParcelTracking = async (req, res) => {
     return res.status(500).json({
       success: false,
       message: 'Failed to retrieve tracking details',
+      error: error.message,
+    });
+  }
+};
+
+export const getAdminOrderStats = async (req, res) => {
+  try {
+    const sevenDaysAgo = new Date();
+    sevenDaysAgo.setHours(0, 0, 0, 0);
+    sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 6);
+
+    const [summaryAgg, dailySalesAgg] = await Promise.all([
+      Order.aggregate([
+        {
+          $group: {
+            _id: null,
+            totalOrders: { $sum: 1 },
+            totalRevenue: {
+              $sum: {
+                $cond: [
+                  { $ne: ['$orderStatus', 'Cancelled'] },
+                  { $ifNull: ['$totalAmount', 0] },
+                  0,
+                ],
+              },
+            },
+          },
+        },
+      ]),
+      Order.aggregate([
+        {
+          $match: {
+            createdAt: { $gte: sevenDaysAgo },
+            orderStatus: { $ne: 'Cancelled' },
+          },
+        },
+        {
+          $group: {
+            _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } },
+            sales: { $sum: { $ifNull: ['$totalAmount', 0] } },
+            orders: { $sum: 1 },
+          },
+        },
+        { $sort: { _id: 1 } },
+      ]),
+    ]);
+
+    const summary = summaryAgg[0] || { totalOrders: 0, totalRevenue: 0 };
+
+    return res.status(200).json({
+      success: true,
+      stats: {
+        totalOrders: summary.totalOrders,
+        totalRevenue: +Number(summary.totalRevenue || 0).toFixed(2),
+        dailySales: dailySalesAgg.map((entry) => ({
+          date: entry._id,
+          sales: +Number(entry.sales || 0).toFixed(2),
+          orders: entry.orders,
+        })),
+      },
+    });
+  } catch (error) {
+    console.error('Error fetching admin order stats:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to fetch admin order stats',
       error: error.message,
     });
   }

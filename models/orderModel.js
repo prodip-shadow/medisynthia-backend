@@ -1,5 +1,6 @@
 // models/orderModel.js
 import mongoose from 'mongoose';
+import crypto from 'crypto';
 
 const orderItemSchema = new mongoose.Schema({
   productId: {
@@ -175,7 +176,7 @@ const orderSchema = new mongoose.Schema({
 orderSchema.pre('validate', function (next) {
   if (!this.orderId) {
     const timestamp = Date.now();
-    const random = Math.floor(Math.random() * 1000);
+    const random = crypto.randomBytes(3).toString('hex').toUpperCase();
     this.orderId = `ORD${timestamp}${random}`;
   }
   if (!this.deliveryOtp) {

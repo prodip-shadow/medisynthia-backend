@@ -22,6 +22,7 @@ import {
     getDeliveryCarriers,
     handleDeliveryAppWebhook,
     getParcelTracking,
+    getAdminOrderStats,
 } from "../controllers/orderController.js";
 
 import { userAuthentication, adminAuthentication, optionalUserAuthentication } from "../middleware/isAuthentication.js";
@@ -85,6 +86,7 @@ router.get('/admin/orders/:orderId', adminAuthentication, getOrderById);
 
 // Get all orders for admin
 router.get('/admin/orders', adminAuthentication, getAllOrders);
+router.get('/admin/stats', adminAuthentication, getAdminOrderStats);
 
 // Get orders by user ID for admin
 router.get('/admin/user-orders/:userId', adminAuthentication, getOrdersByUserId);

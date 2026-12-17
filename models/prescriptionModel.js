@@ -8,6 +8,8 @@ const prescriptionSchema = new mongoose.Schema({
         default: null
     },
     isGuest: { type: Boolean, default: false },
+    guestPhone: { type: String, default: null },
+    usedByOrderId: { type: mongoose.Schema.Types.ObjectId, ref: "Order", default: null },
     notes: { type: String },
     status: { type: String, enum: ['Pending', 'Approved', 'Rejected'], default: 'Pending' },
     prescriptionUrl:{type:String},
