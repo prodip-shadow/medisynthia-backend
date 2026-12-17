@@ -4,6 +4,7 @@ import { Prescription } from '../models/prescriptionModel.js';
 import { User } from '../models/userModel.js';
 import { Cart } from '../models/cartModel.js';
 import { broadcastLiveNotification } from '../socketHandlers/chatHandler.js';
+import { normalizePhone } from '../utils/phoneHelper.js';
 
 // Helper function to initiate an SSLCommerz payment session
 export const initiateSslSession = async (order, customerOverride = {}) => {
@@ -130,6 +131,15 @@ export const initOrderPayment = async (req, res) => {
           message: 'Access denied: you do not own this order',
         });
       }
+    } else {
+      const providedPhone = normalizePhone(req.body?.phone);
+      const expectedPhone = normalizePhone(order.guestInfo?.phone || order.shippingAddress?.phone);
+      if (!providedPhone || !expectedPhone || providedPhone !== expectedPhone) {
+        return res.status(403).json({
+          success: false,
+          message: 'Valid guest phone number is required to initialize payment',
+        });
+      }
     }
 
     if (order.paymentStatus === 'completed') {
@@ -212,6 +222,19 @@ export const sslPaymentSuccess = async (req, res) => {
     if (order.paymentStatus === 'completed') {
       const redirectUrl = `${frontUrl}/confirmation?orderId=${order.orderId}&payment=success`;
       return renderRedirect(res, redirectUrl, 'Payment successful! Redirecting to confirmation...');
+    }
+
+    if (order.orderStatus === 'Cancelled') {
+      const redirectUrl = `${frontUrl}/confirmation?orderId=${order.orderId}&payment=error&message=OrderCancelled`;
+      return renderRedirect(res, redirectUrl, 'Order is cancelled and cannot be paid.');
+    }
+
+    if (order.prescriptionId) {
+      const prescription = await Prescription.findById(order.prescriptionId);
+      if (!prescription || prescription.status !== 'Approved') {
+        const redirectUrl = `${frontUrl}/confirmation?orderId=${order.orderId}&payment=error&message=PrescriptionNotApproved`;
+        return renderRedirect(res, redirectUrl, 'Prescription must be approved before payment.');
+      }
     }
 
     const { isValid, validatedInfo } = await validateSslCommerzTransaction(paymentData.val_id, order);
@@ -346,6 +369,17 @@ export const sslPaymentIPN = async (req, res) => {
 
     if (order.paymentStatus === 'completed') {
       return res.status(200).json({ success: true, message: 'IPN already processed' });
+    }
+
+    if (order.orderStatus === 'Cancelled') {
+      return res.status(400).json({ success: false, message: 'Cannot complete payment for a cancelled order' });
+    }
+
+    if (order.prescriptionId) {
+      const prescription = await Prescription.findById(order.prescriptionId);
+      if (!prescription || prescription.status !== 'Approved') {
+        return res.status(400).json({ success: false, message: 'Prescription must be approved before payment' });
+      }
     }
 
     const { isValid, validatedInfo } = await validateSslCommerzTransaction(val_id, order);

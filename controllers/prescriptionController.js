@@ -1,10 +1,13 @@
 import { Prescription } from "../models/prescriptionModel.js";
 import { Order } from "../models/orderModel.js";
 import { Products } from "../models/productModel.js";
+import { Coupon } from "../models/couponModel.js";
 import fs from "fs";
 import path from "path";
 import { uploadFileAndCleanup, deleteFromCloudinary, cleanupLocalFile } from "../config/cloudinary.js";
 import { broadcastLiveNotification } from "../socketHandlers/chatHandler.js";
+import { normalizePhone } from "../utils/phoneHelper.js";
+import { sendGuestPrescriptionStatusEmail } from "../email/orderConfirmationMail.js";
 
 const UPLOADS_DIR = path.join(process.cwd(), "uploads");
 
@@ -54,7 +57,7 @@ export const uploadPrescription = async (req, res) => {
     const prescription = await Prescription.create({
       userId,
       isGuest,
-      guestPhone: isGuest ? String(data.guestPhone).trim() : null,
+      guestPhone: isGuest ? normalizePhone(data.guestPhone) : null,
       notes: data.notes,
       prescriptionUrl,
     });
@@ -148,26 +151,6 @@ export const deletePrescription = async (req, res) => {
     const prescription = await Prescription.findById(id);
     if (!prescription) {
       return res.status(404).json({ success: false, message: "Prescription not found" });
-    }
-
-    if (status === 'Rejected') {
-      const pendingOrders = await Order.find({
-        prescriptionId: prescription._id,
-        orderStatus: 'Pending',
-      });
-      for (const order of pendingOrders) {
-        order.orderStatus = 'Cancelled';
-        await order.save();
-        for (const item of order.items || []) {
-          const qty = Number(item.quantity);
-          if (!item.productId || !Number.isInteger(qty) || qty < 1) continue;
-          try {
-            await Products.findByIdAndUpdate(item.productId, { $inc: { stock: qty } });
-          } catch (stockErr) {
-            console.error(`Warning: Failed to restore stock for product ${item.productId}:`, stockErr.message);
-          }
-        }
-      }
     }
 
     const requesterId = (req.user?._id || req.user?.id)?.toString();
@@ -297,26 +280,6 @@ export const getPrescriptionById = async (req, res) => {
       return res.status(404).json({ success: false, message: "Prescription not found" });
     }
 
-    if (status === 'Rejected') {
-      const pendingOrders = await Order.find({
-        prescriptionId: prescription._id,
-        orderStatus: 'Pending',
-      });
-      for (const order of pendingOrders) {
-        order.orderStatus = 'Cancelled';
-        await order.save();
-        for (const item of order.items || []) {
-          const qty = Number(item.quantity);
-          if (!item.productId || !Number.isInteger(qty) || qty < 1) continue;
-          try {
-            await Products.findByIdAndUpdate(item.productId, { $inc: { stock: qty } });
-          } catch (stockErr) {
-            console.error(`Warning: Failed to restore stock for product ${item.productId}:`, stockErr.message);
-          }
-        }
-      }
-    }
-
     res.status(200).json({
       success: true,
       prescription,
@@ -351,6 +314,9 @@ export const updatePrescriptionStatus = async (req, res) => {
     }
 
     const updateData = { status };
+    if (status === 'Rejected') {
+      updateData.usedByOrderId = null;
+    }
     if (reviewNotes !== undefined) {
       updateData.reviewNotes = String(reviewNotes).trim();
     }
@@ -374,15 +340,35 @@ export const updatePrescriptionStatus = async (req, res) => {
         orderStatus: 'Pending',
       });
       for (const order of pendingOrders) {
-        order.orderStatus = 'Cancelled';
-        await order.save();
-        for (const item of order.items || []) {
+        const prevOrder = await Order.findOneAndUpdate(
+          { _id: order._id, orderStatus: { $ne: 'Cancelled' } },
+          { $set: { orderStatus: 'Cancelled' } },
+          { new: false }
+        );
+        if (!prevOrder) continue;
+
+        for (const item of prevOrder.items || []) {
           const qty = Number(item.quantity);
           if (!item.productId || !Number.isInteger(qty) || qty < 1) continue;
           try {
             await Products.findByIdAndUpdate(item.productId, { $inc: { stock: qty } });
           } catch (stockErr) {
             console.error(`Warning: Failed to restore stock for product ${item.productId}:`, stockErr.message);
+          }
+        }
+
+        const couponCode = prevOrder.coupon?.code || prevOrder.couponCode;
+        if (couponCode) {
+          try {
+            await Coupon.findOneAndUpdate(
+              { code: couponCode, usedCount: { $gt: 0 } },
+              {
+                $inc: { usedCount: -1 },
+                $pull: { usedBy: { orderId: prevOrder.orderId } },
+              }
+            );
+          } catch (couponErr) {
+            console.error(`Warning: Failed to roll back coupon ${couponCode}:`, couponErr.message);
           }
         }
       }
@@ -413,6 +399,28 @@ export const updatePrescriptionStatus = async (req, res) => {
         });
       } catch (notifErr) {
         console.error("Live notification error on prescription status update:", notifErr);
+      }
+
+      if (prescription.isGuest || !targetUserId) {
+        try {
+          const linkedOrders = await Order.find({ prescriptionId: prescription._id });
+          const reason = (rejectionReason || reviewNotes || '').toString().trim();
+          for (const linkedOrder of linkedOrders) {
+            if (linkedOrder.guestInfo?.email) {
+              sendGuestPrescriptionStatusEmail({
+                to: linkedOrder.guestInfo.email,
+                customerName: linkedOrder.guestInfo.name,
+                orderId: linkedOrder.orderId,
+                status,
+                reason,
+              }).catch((emailErr) => {
+                console.error("Warning: Failed to send guest prescription status email:", emailErr.message);
+              });
+            }
+          }
+        } catch (orderLookupErr) {
+          console.error("Warning: Failed to look up guest orders for prescription email:", orderLookupErr.message);
+        }
       }
     }
 

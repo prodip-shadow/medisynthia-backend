@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { Order } from '../models/orderModel.js';
+import { Prescription } from '../models/prescriptionModel.js';
 import { broadcastLiveNotification } from '../socketHandlers/chatHandler.js';
 
 export const SUPPORTED_CARRIERS = [
@@ -224,6 +225,12 @@ export const handleDeliveryWebhook = async (webhookData) => {
   let updatedOrderStatus = order.orderStatus;
 
   if (['delivered', 'completed', 'successful'].includes(normalizedStatus)) {
+    if (order.prescriptionId) {
+      const rx = await Prescription.findById(order.prescriptionId);
+      if (!rx || rx.status !== 'Approved') {
+        return { success: false, status: 400, message: 'Prescription must be approved before delivery' };
+      }
+    }
     if (order.paymentMethod !== 'cash_on_delivery' && order.paymentStatus !== 'completed') {
       throw new Error(`Cannot mark unpaid online order ${order.orderId} as delivered before payment completion`);
     }

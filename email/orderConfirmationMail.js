@@ -112,3 +112,80 @@ export const sendOrderConfirmationEmail = async ({
     html,
   });
 };
+
+export const sendGuestPrescriptionStatusEmail = async ({
+  to,
+  customerName,
+  orderId,
+  status,
+  reason = '',
+}) => {
+  if (!to) return;
+
+  const transporter = nodemailer.createTransport({
+    service: 'gmail',
+    auth: {
+      user: process.env.EMAIL_ADD,
+      pass: process.env.APP_PASS,
+    },
+  });
+
+  const frontUrl = (process.env.FRONT_URL || 'http://localhost:3000').replace(/\/+$/, '');
+  const orderLink = `${frontUrl}/order/${encodeURIComponent(orderId)}`;
+  const isApproved = status === 'Approved';
+
+  const subject = isApproved
+    ? `Prescription Approved for Order #${orderId}`
+    : `Prescription Rejected - Order #${orderId} Cancelled`;
+
+  const bodyHtml = isApproved
+    ? `
+      <p style="margin:0 0 12px;font-size:14px;color:#374151;">
+        Good news! Your prescription for order <strong>#${escapeHtml(orderId)}</strong> has been <strong>Approved</strong> by our pharmacist.
+      </p>
+      <p style="margin:0 0 18px;font-size:14px;color:#374151;">
+        You can now view your order and complete your payment using the link below:
+      </p>
+      <p style="margin:0 0 18px;">
+        <a href="${escapeHtml(orderLink)}" style="display:inline-block;padding:10px 18px;background:#059669;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;">
+          Complete Payment / View Order
+        </a>
+      </p>
+      <p style="margin:0;font-size:12px;color:#6b7280;">Order link: ${escapeHtml(orderLink)}</p>
+    `
+    : `
+      <p style="margin:0 0 12px;font-size:14px;color:#374151;">
+        Unfortunately, your prescription for order <strong>#${escapeHtml(orderId)}</strong> was <strong>Rejected</strong>, and the linked order has been cancelled.
+      </p>
+      ${reason ? `<p style="margin:0 0 12px;font-size:14px;color:#b91c1c;"><strong>Reason:</strong> ${escapeHtml(reason)}</p>` : ''}
+      <p style="margin:0;font-size:14px;color:#374151;">
+        Please upload a valid prescription and place a new order if you still need these medicines.
+      </p>
+    `;
+
+  const html = `
+    <div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;color:#1f2937;background:#ffffff;border:1px solid #e5e7eb;border-radius:10px;overflow:hidden;">
+      <div style="background:${isApproved ? '#059669' : '#dc2626'};color:#ffffff;padding:20px 24px;">
+        <h1 style="margin:0;font-size:20px;">MediSynthia Prescription Update</h1>
+        <p style="margin:4px 0 0;font-size:13px;opacity:0.9;">Order #${escapeHtml(orderId)}</p>
+      </div>
+      <div style="padding:24px;">
+        <p style="margin:0 0 12px;font-size:15px;">Hello ${escapeHtml(customerName || 'Customer')},</p>
+        ${bodyHtml}
+        <p style="margin:20px 0 0;font-size:12px;color:#6b7280;">&copy; ${new Date().getFullYear()} MediSynthia. All rights reserved.</p>
+      </div>
+    </div>
+  `;
+
+  const text = isApproved
+    ? `Hello ${customerName || 'Customer'}, your prescription for order #${orderId} has been Approved. Complete your payment here: ${orderLink}`
+    : `Hello ${customerName || 'Customer'}, your prescription for order #${orderId} was Rejected and your order has been cancelled.${reason ? ` Reason: ${reason}` : ''}`;
+
+  await transporter.sendMail({
+    from: process.env.EMAIL_ADD,
+    to,
+    subject,
+    text,
+    html,
+  });
+};

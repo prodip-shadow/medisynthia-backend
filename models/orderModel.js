@@ -181,7 +181,7 @@ orderSchema.pre('validate', function (next) {
   }
   if (!this.deliveryOtp) {
     // Generate 6-digit numeric OTP for delivery confirmation
-    this.deliveryOtp = Math.floor(100000 + Math.random() * 900000).toString();
+    this.deliveryOtp = crypto.randomInt(100000, 1000000).toString();
   }
   next();
 });

@@ -13,24 +13,37 @@ import { generateInvoiceHtml } from '../utils/invoiceHelper.js';
 import { dispatchToDeliveryApp, handleDeliveryWebhook, SUPPORTED_CARRIERS } from '../utils/deliveryAppHelper.js';
 import { initiateSslSession } from './paymentController.js';
 import { sendOrderConfirmationEmail } from '../email/orderConfirmationMail.js';
+import { normalizePhone } from '../utils/phoneHelper.js';
 
 const maskOtpInInstruction = (value) => {
   if (typeof value !== 'string') return value;
-  return value.replace(/(Verify Delivery OTP\s*\()[^)]+(\))/gi, '$1******$2');
+  return value
+    .replace(/(Verify Delivery OTP\s*\()[^)]+(\))/gi, '$1******$2')
+    .replace(/(Delivery\s*OTP\s*[:#-]?\s*)\d{4,8}/gi, '$1******');
 };
 
 const stripOtpFields = (value) => {
   if (Array.isArray(value)) {
     return value.map(stripOtpFields);
   }
-  if (value && typeof value === 'object' && !(value instanceof Date)) {
+  if (
+    value &&
+    typeof value === 'object' &&
+    !(value instanceof Date) &&
+    !(value instanceof mongoose.Types.ObjectId) &&
+    value._bsontype !== 'ObjectId' &&
+    !Buffer.isBuffer(value)
+  ) {
     const plain = typeof value.toObject === 'function' ? value.toObject() : value;
     const result = {};
     for (const [key, val] of Object.entries(plain)) {
       if (key === 'delivery_otp' || key === 'deliveryOtp') {
         continue;
       }
-      if ((key === 'special_instruction' || key === 'note') && typeof val === 'string') {
+      if (
+        (key === 'special_instruction' || key === 'note' || key === 'courierNotes' || key === 'deliveryNotes') &&
+        typeof val === 'string'
+      ) {
         result[key] = maskOtpInInstruction(val);
       } else {
         result[key] = stripOtpFields(val);
@@ -42,19 +55,10 @@ const stripOtpFields = (value) => {
 };
 
 const sanitizeAdminOrder = (order) => {
-  const safeOrder = typeof order.toObject === 'function' ? order.toObject() : { ...order };
-  const hasOtp = Boolean(safeOrder.deliveryOtp);
-  delete safeOrder.deliveryOtp;
+  const raw = typeof order.toObject === 'function' ? order.toObject() : { ...order };
+  const hasOtp = Boolean(raw.deliveryOtp);
+  const safeOrder = stripOtpFields(raw);
   safeOrder.deliveryOtpRequired = hasOtp;
-  if (safeOrder.deliveryPartner) {
-    safeOrder.deliveryPartner = { ...safeOrder.deliveryPartner };
-    if (safeOrder.deliveryPartner.deliveryPayload) {
-      safeOrder.deliveryPartner.deliveryPayload = stripOtpFields(safeOrder.deliveryPartner.deliveryPayload);
-    }
-    if (safeOrder.deliveryPartner.deliveryAppResponse) {
-      safeOrder.deliveryPartner.deliveryAppResponse = stripOtpFields(safeOrder.deliveryPartner.deliveryAppResponse);
-    }
-  }
   return safeOrder;
 };
 
@@ -87,8 +91,8 @@ const validatePrescriptionForOrder = async ({
     if (prescription.usedByOrderId) {
       return { valid: false, status: 400, message: "This prescription has already been used for another order" };
     }
-    const normalizedRxPhone = String(prescription.guestPhone || '').trim();
-    const normalizedGuestPhone = String(guestPhone || '').trim();
+    const normalizedRxPhone = normalizePhone(prescription.guestPhone);
+    const normalizedGuestPhone = normalizePhone(guestPhone);
     if (!normalizedRxPhone || !normalizedGuestPhone || normalizedRxPhone !== normalizedGuestPhone) {
       return { valid: false, status: 400, message: "Prescription phone number does not match guest phone number" };
     }
@@ -101,12 +105,16 @@ const validatePrescriptionForOrder = async ({
       }
       return { valid: false, status: 400, message: "An approved prescription is required for one or more medicines in your order" };
     }
-    if (prescription.status !== 'Approved') {
+    // Registered-user prescriptions are intentionally reusable for chronic/repeat medications;
+  // ownership (prescription.userId === userId) and Approved status are enforced below.
+  if (prescription.status !== 'Approved') {
       return { valid: false, status: 400, message: "An approved prescription is required for one or more medicines in your order" };
     }
     return { valid: true, prescriptionId: prescription._id, isPendingVerification: false };
   }
 
+  // Registered-user prescriptions are intentionally reusable for chronic/repeat medications;
+  // ownership (prescription.userId === userId) and Approved status are enforced below.
   if (prescription.status !== 'Approved') {
     return { valid: false, status: 400, message: "An approved prescription is required for one or more medicines in your order" };
   }
@@ -497,6 +505,12 @@ export const createOrder = async (req, res) => {
         try {
           await Order.findByIdAndDelete(order._id);
           await restoreStock(orderItems);
+          if (requiresPrescription && validatedPrescriptionId) {
+            await Prescription.findOneAndUpdate(
+              { _id: validatedPrescriptionId, usedByOrderId: order._id },
+              { $set: { usedByOrderId: null } }
+            );
+          }
           if (couponDoc && couponDiscount > 0) {
             await rollbackCouponUsage(couponDoc.code, order.orderId);
           }
@@ -729,6 +743,13 @@ export const updateOrderStatus = async (req, res) => {
 
     const wasCancelled = order.orderStatus === 'Cancelled';
 
+    if (wasCancelled && orderStatus && orderStatus !== 'Cancelled') {
+      return res.status(400).json({
+        success: false,
+        message: "Cannot change status of a cancelled order",
+      });
+    }
+
     const statusesRequiringApprovedRx = ['Confirmed', 'Processing', 'Shipped', 'Delivered'];
     if (orderStatus && statusesRequiringApprovedRx.includes(orderStatus) && order.prescriptionId) {
       const rx = await Prescription.findById(order.prescriptionId);
@@ -758,26 +779,49 @@ export const updateOrderStatus = async (req, res) => {
       order.deliveryDate = new Date();
     }
 
-    if (orderStatus) order.orderStatus = orderStatus;
-    if (trackingNumber) order.trackingNumber = trackingNumber;
-    if (carrier) order.carrier = carrier;
+    let updatedOrder = order;
+    if (orderStatus === 'Cancelled') {
+      const updateSet = { orderStatus: 'Cancelled' };
+      if (trackingNumber) updateSet.trackingNumber = trackingNumber;
+      if (carrier) updateSet.carrier = carrier;
 
-    await order.save();
+      const prevOrder = await Order.findOneAndUpdate(
+        { _id: order._id, orderStatus: { $ne: 'Cancelled' } },
+        { $set: updateSet },
+        { new: false }
+      );
 
-    if (!wasCancelled && order.orderStatus === 'Cancelled') {
-      await restoreStock(order.items);
+      if (prevOrder) {
+        await restoreStock(prevOrder.items);
+        const couponCode = prevOrder.coupon?.code || prevOrder.couponCode;
+        if (couponCode && prevOrder.couponDiscount > 0) {
+          await rollbackCouponUsage(couponCode, prevOrder.orderId);
+        }
+        if (prevOrder.prescriptionId) {
+          await Prescription.findOneAndUpdate(
+            { _id: prevOrder.prescriptionId, usedByOrderId: prevOrder._id },
+            { $set: { usedByOrderId: null } }
+          );
+        }
+      }
+      updatedOrder = await Order.findById(order._id);
+    } else {
+      if (orderStatus) order.orderStatus = orderStatus;
+      if (trackingNumber) order.trackingNumber = trackingNumber;
+      if (carrier) order.carrier = carrier;
+      await order.save();
     }
 
     // Trigger Live Push Notification to User for Order Status Update (#20)
     try {
       await broadcastLiveNotification({
-        recipientId: order.userId,
+        recipientId: updatedOrder.userId,
         recipientRole: "user",
         title: "Order Status Updated",
-        message: `Your order #${order.orderId} status has been updated to '${order.orderStatus}'.`,
+        message: `Your order #${updatedOrder.orderId} status has been updated to '${updatedOrder.orderStatus}'.`,
         type: "order_status",
-        link: `/order/${order.orderId}`,
-        metadata: { orderId: order.orderId, orderStatus: order.orderStatus }
+        link: `/order/${updatedOrder.orderId}`,
+        metadata: { orderId: updatedOrder.orderId, orderStatus: updatedOrder.orderStatus }
       });
     } catch (notifErr) {
       console.error("Live notification error on status update:", notifErr);
@@ -786,7 +830,7 @@ export const updateOrderStatus = async (req, res) => {
     res.status(200).json({
       success: true,
       message: "Order status updated",
-      order: sanitizeAdminOrder(order)
+      order: sanitizeAdminOrder(updatedOrder)
     });
   } catch (error) {
     res.status(500).json({
@@ -825,6 +869,16 @@ export const confirmOrderDelivery = async (req, res) => {
       });
     }
 
+    if (order.prescriptionId) {
+      const rx = await Prescription.findById(order.prescriptionId);
+      if (!rx || rx.status !== 'Approved') {
+        return res.status(400).json({
+          success: false,
+          message: "Prescription must be approved before delivery"
+        });
+      }
+    }
+
     if (order.deliveryOtp !== otp.toString().trim()) {
       return res.status(400).json({
         success: false,
@@ -854,7 +908,7 @@ export const confirmOrderDelivery = async (req, res) => {
     res.status(200).json({
       success: true,
       message: "Delivery confirmed successfully via OTP",
-      order
+      order: sanitizeAdminOrder(order)
     });
   } catch (error) {
     res.status(500).json({
@@ -909,6 +963,13 @@ export const confirmDeliveryByRider = async (req, res) => {
       return res.status(400).json({ success: false, message: "Order is already marked as Delivered" });
     }
 
+    if (order.prescriptionId) {
+      const rx = await Prescription.findById(order.prescriptionId);
+      if (!rx || rx.status !== 'Approved') {
+        return res.status(400).json({ success: false, message: "Prescription must be approved before delivery" });
+      }
+    }
+
     if (!order.deliveryOtp) {
       return res.status(400).json({ success: false, message: "Delivery OTP is not configured for this order" });
     }
@@ -947,7 +1008,7 @@ export const confirmDeliveryByRider = async (req, res) => {
     res.status(200).json({
       success: true,
       message: "Delivery confirmed successfully via OTP by delivery partner",
-      order
+      order: sanitizeAdminOrder(order)
     });
   } catch (error) {
     res.status(500).json({
@@ -993,20 +1054,40 @@ export const cancelOrder = async (req, res) => {
       });
     }
 
-    order.orderStatus = "Cancelled";
-    await order.save();
+    const prevOrder = await Order.findOneAndUpdate(
+      { _id: order._id, orderStatus: { $nin: ["Cancelled", "Shipped", "Delivered"] } },
+      { $set: { orderStatus: "Cancelled" } },
+      { new: false }
+    );
 
-    await restoreStock(order.items);
+    if (!prevOrder) {
+      return res.status(400).json({
+        success: false,
+        message: "Order is already cancelled or cannot be cancelled"
+      });
+    }
+
+    await restoreStock(prevOrder.items);
 
     // Roll back coupon usage if coupon was applied (#5)
-    if (order.coupon && order.coupon.code && order.couponDiscount > 0) {
-      await rollbackCouponUsage(order.coupon.code, order.orderId);
+    const couponCode = prevOrder.coupon?.code || prevOrder.couponCode;
+    if (couponCode && prevOrder.couponDiscount > 0) {
+      await rollbackCouponUsage(couponCode, prevOrder.orderId);
     }
+
+    if (prevOrder.prescriptionId) {
+      await Prescription.findOneAndUpdate(
+        { _id: prevOrder.prescriptionId, usedByOrderId: prevOrder._id },
+        { $set: { usedByOrderId: null } }
+      );
+    }
+
+    const updatedOrder = await Order.findById(order._id);
 
     res.status(200).json({
       success: true,
       message: "Order cancelled successfully",
-      order
+      order: updatedOrder
     });
   } catch (error) {
     res.status(500).json({
@@ -1169,7 +1250,7 @@ export const createOrderForCustomer = async (req, res) => {
     const finalTotalAmount = +(discountedSubtotal + deliveryCharge).toFixed(2);
 
     const order = new Order({
-      orderId: `ORD${Date.now()}${Math.random().toString(36).substr(2, 9).toUpperCase()}`,
+      orderId: `ORD${Date.now().toString().slice(-6)}${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
       userId,
       items: orderItems,
       prescriptionId: rxCheck.prescriptionId,
@@ -1314,6 +1395,7 @@ const buildValidatedOrderItems = async (rawItems) => {
   }
 
   let subtotal = 0;
+  let requiresPrescription = false;
   const validatedItems = [];
 
   for (const item of rawItems) {
@@ -1356,6 +1438,10 @@ const buildValidatedOrderItems = async (rawItems) => {
       };
     }
 
+    if (product.prescriptionRequired) {
+      requiresPrescription = true;
+    }
+
     const price = computeProductEffectivePrice(product);
     validatedItems.push({
       productId: product._id,
@@ -1367,7 +1453,7 @@ const buildValidatedOrderItems = async (rawItems) => {
     subtotal = +(subtotal + price * qty).toFixed(2);
   }
 
-  return { validatedItems, subtotal };
+  return { validatedItems, subtotal, requiresPrescription };
 };
 
 const recalculateOrderTotals = async (order, newSubtotal) => {
@@ -1450,12 +1536,29 @@ export const updateOrderItems = async (req, res) => {
       });
     }
 
-    const { errorStatus, errorMessage, validatedItems, subtotal } = await buildValidatedOrderItems(items);
+    const { errorStatus, errorMessage, validatedItems, subtotal, requiresPrescription } = await buildValidatedOrderItems(items);
     if (errorStatus) {
       return res.status(errorStatus).json({
         success: false,
         message: errorMessage,
       });
+    }
+
+    if (requiresPrescription) {
+      const rxCheck = await validatePrescriptionForOrder({
+        requiresPrescription: true,
+        prescriptionId: req.body?.prescriptionId || order.prescriptionId,
+        userId: order.userId || null,
+        guestPhone: order.guestInfo?.phone || null,
+        allowPendingGuest: false,
+      });
+      if (!rxCheck.valid) {
+        return res.status(rxCheck.status).json({
+          success: false,
+          message: rxCheck.message,
+        });
+      }
+      order.prescriptionId = rxCheck.prescriptionId;
     }
 
     const stockUpdate = await replaceOrderStock(order.items, validatedItems);
@@ -1592,12 +1695,28 @@ export const updateOrderByUser = async (req, res) => {
 
     // Update items if provided
     if (updates.items !== undefined) {
-      const { errorStatus, errorMessage, validatedItems, subtotal } = await buildValidatedOrderItems(updates.items);
+      const { errorStatus, errorMessage, validatedItems, subtotal, requiresPrescription } = await buildValidatedOrderItems(updates.items);
       if (errorStatus) {
         return res.status(errorStatus).json({
           success: false,
           message: errorMessage
         });
+      }
+      if (requiresPrescription) {
+        const rxCheck = await validatePrescriptionForOrder({
+          requiresPrescription: true,
+          prescriptionId: updates.prescriptionId || order.prescriptionId,
+          userId: order.userId || null,
+          guestPhone: order.guestInfo?.phone || null,
+          allowPendingGuest: false,
+        });
+        if (!rxCheck.valid) {
+          return res.status(rxCheck.status).json({
+            success: false,
+            message: rxCheck.message,
+          });
+        }
+        order.prescriptionId = rxCheck.prescriptionId;
       }
       const stockUpdate = await replaceOrderStock(order.items, validatedItems);
       if (!stockUpdate.ok) {
@@ -1666,12 +1785,28 @@ export const updateOrderByAdmin = async (req, res) => {
 
     // Update items if provided
     if (updates.items !== undefined) {
-      const { errorStatus, errorMessage, validatedItems, subtotal } = await buildValidatedOrderItems(updates.items);
+      const { errorStatus, errorMessage, validatedItems, subtotal, requiresPrescription } = await buildValidatedOrderItems(updates.items);
       if (errorStatus) {
         return res.status(errorStatus).json({
           success: false,
           message: errorMessage
         });
+      }
+      if (requiresPrescription) {
+        const rxCheck = await validatePrescriptionForOrder({
+          requiresPrescription: true,
+          prescriptionId: updates.prescriptionId || order.prescriptionId,
+          userId: order.userId || null,
+          guestPhone: order.guestInfo?.phone || null,
+          allowPendingGuest: false,
+        });
+        if (!rxCheck.valid) {
+          return res.status(rxCheck.status).json({
+            success: false,
+            message: rxCheck.message,
+          });
+        }
+        order.prescriptionId = rxCheck.prescriptionId;
       }
       if (order.orderStatus !== "Cancelled") {
         const stockUpdate = await replaceOrderStock(order.items, validatedItems);
@@ -1728,6 +1863,13 @@ export const deleteOrder = async (req, res) => {
       if (order.coupon && order.coupon.code && order.couponDiscount > 0) {
         await rollbackCouponUsage(order.coupon.code, order.orderId);
       }
+    }
+
+    if (order.prescriptionId) {
+      await Prescription.findOneAndUpdate(
+        { _id: order.prescriptionId, usedByOrderId: order._id },
+        { $set: { usedByOrderId: null } }
+      );
     }
 
     await Order.deleteOne({ orderId });
@@ -1915,7 +2057,7 @@ export const createGuestOrder = async (req, res) => {
       requiresPrescription,
       prescriptionId,
       userId: null,
-      guestPhone: shippingAddress?.phone || guestInfo?.phone,
+      guestPhone: guestInfo?.phone,
       allowPendingGuest: true,
     });
     if (!rxCheck.valid) {
@@ -1924,6 +2066,8 @@ export const createGuestOrder = async (req, res) => {
         message: rxCheck.message,
       });
     }
+
+    const validatedPrescriptionId = requiresPrescription ? rxCheck.prescriptionId : null;
 
     const stockResult = await decrementStockAtomically(orderItems);
     if (!stockResult.ok) {
@@ -1945,7 +2089,7 @@ export const createGuestOrder = async (req, res) => {
           phone: guestInfo.phone.trim(),
         },
         items: orderItems,
-        prescriptionId: rxCheck.prescriptionId,
+        prescriptionId: validatedPrescriptionId,
         subtotal,
         coupon: appliedCouponData,
         couponDiscount,
@@ -1959,8 +2103,20 @@ export const createGuestOrder = async (req, res) => {
       throw createErr;
     }
 
-    if (rxCheck.prescriptionId) {
-      await Prescription.findByIdAndUpdate(rxCheck.prescriptionId, { usedByOrderId: order._id });
+    if (requiresPrescription && validatedPrescriptionId) {
+      const claimedRx = await Prescription.findOneAndUpdate(
+        { _id: validatedPrescriptionId, usedByOrderId: null },
+        { $set: { usedByOrderId: order._id } },
+        { new: true }
+      );
+      if (!claimedRx) {
+        await Order.findByIdAndDelete(order._id);
+        await restoreStock(orderItems);
+        return res.status(400).json({
+          success: false,
+          message: "This prescription has already been used for another order",
+        });
+      }
     }
 
     if (couponDoc && couponDiscount > 0) {
@@ -1988,6 +2144,12 @@ export const createGuestOrder = async (req, res) => {
         try {
           await Order.findByIdAndDelete(order._id);
           await restoreStock(orderItems);
+          if (requiresPrescription && validatedPrescriptionId) {
+            await Prescription.findOneAndUpdate(
+              { _id: validatedPrescriptionId, usedByOrderId: order._id },
+              { $set: { usedByOrderId: null } }
+            );
+          }
           if (couponDoc && couponDiscount > 0) {
             await rollbackCouponUsage(couponDoc.code, order.orderId);
           }
@@ -2110,8 +2272,7 @@ export const getOrderInvoice = async (req, res) => {
       return res.status(200).send(invoiceHtml);
     }
 
-    const safeOrder = order.toObject();
-    delete safeOrder.deliveryOtp;
+    const safeOrder = sanitizeAdminOrder(order);
 
     return res.status(200).json({
       success: true,
@@ -2261,6 +2422,9 @@ export const handleDeliveryAppWebhook = async (req, res) => {
     }
 
     const result = await handleDeliveryWebhook(req.body);
+    if (result && result.success === false) {
+      return res.status(result.status || 400).json(result);
+    }
     return res.status(200).json(result);
   } catch (error) {
     console.error("Delivery webhook error:", error);
@@ -2328,9 +2492,11 @@ export const getParcelTracking = async (req, res) => {
 
 export const getAdminOrderStats = async (req, res) => {
   try {
-    const sevenDaysAgo = new Date();
-    sevenDaysAgo.setHours(0, 0, 0, 0);
-    sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 6);
+    const DHAKA_OFFSET_MS = 6 * 60 * 60 * 1000;
+    const nowDhaka = new Date(Date.now() + DHAKA_OFFSET_MS);
+    nowDhaka.setUTCHours(0, 0, 0, 0);
+    nowDhaka.setUTCDate(nowDhaka.getUTCDate() - 6);
+    const sevenDaysAgo = new Date(nowDhaka.getTime() - DHAKA_OFFSET_MS);
 
     const [summaryAgg, dailySalesAgg] = await Promise.all([
       Order.aggregate([
@@ -2341,7 +2507,12 @@ export const getAdminOrderStats = async (req, res) => {
             totalRevenue: {
               $sum: {
                 $cond: [
-                  { $ne: ['$orderStatus', 'Cancelled'] },
+                  {
+                    $and: [
+                      { $ne: ['$orderStatus', 'Cancelled'] },
+                      { $in: ['$paymentStatus', ['completed', 'paid']] },
+                    ],
+                  },
                   { $ifNull: ['$totalAmount', 0] },
                   0,
                 ],
@@ -2359,7 +2530,7 @@ export const getAdminOrderStats = async (req, res) => {
         },
         {
           $group: {
-            _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } },
+            _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: 'Asia/Dhaka' } },
             sales: { $sum: { $ifNull: ['$totalAmount', 0] } },
             orders: { $sum: 1 },
           },
